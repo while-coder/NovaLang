@@ -1,0 +1,549 @@
+// Nova Bytecode Module (.nvb / NVBC v1) Serializer, Deserializer & Verifier
+// Enables write-once cross-platform distribution:
+//   .nv -> .nvb (single-file portable bytecode) -> interp (sandboxed) / jit (native) / aot (sourceless)
+
+import "ir.nv";
+
+const NVB_VERSION: int = 1;
+const NVB_MAX_OP: int = 40;
+
+fn bc_emit_u32(b: bytes, v: int) {
+    bytes_push(b, v & 0xFF);
+    bytes_push(b, (v >> 8) & 0xFF);
+    bytes_push(b, (v >> 16) & 0xFF);
+    bytes_push(b, (v >> 24) & 0xFF);
+}
+
+fn bc_emit_i64(b: bytes, v: int) {
+    bc_emit_u32(b, v);
+    bc_emit_u32(b, v >> 32);
+}
+
+fn bc_emit_str(b: bytes, s: str) {
+    let n = len(s);
+    bc_emit_u32(b, n);
+    for i in 0..n {
+        bytes_push(b, s[i]);
+    }
+}
+
+fn bc_fnv1a_bytes(b: bytes, n: int) -> int {
+    let h: u32 = 2166136261;
+    for i in 0..n {
+        let bv: u32 = (bytes_get(b, i) & 0xFF) as u32;
+        h = h ^ bv;
+        h = h * 16777619;
+    }
+    return h as int;
+}
+
+fn bc_fnv1a_str(s: str, n: int) -> int {
+    let h: u32 = 2166136261;
+    for i in 0..n {
+        let bv: u32 = (s[i] & 0xFF) as u32;
+        h = h ^ bv;
+        h = h * 16777619;
+    }
+    return h as int;
+}
+
+fn bc_op_kind(c: OpCode) -> int {
+    // 0 = no operands, 1 = i32 arg0, 2 = i32 arg0 + i32 arg1, 3 = i64 arg0
+    if c == OpCode::PushInt { return 3; }
+    if c == OpCode::PushStr || c == OpCode::LoadLocal || c == OpCode::StoreLocal || c == OpCode::Narrow || c == OpCode::Jump || c == OpCode::JumpIfFalse || c == OpCode::JumpIfTrue {
+        return 1;
+    }
+    if c == OpCode::Call || c == OpCode::CallRt || c == OpCode::LoadField || c == OpCode::StoreField {
+        return 2;
+    }
+    return 0;
+}
+
+fn bc_opcode_from_int(n: int) -> OpCode {
+    match n {
+        0 => { return OpCode::PushInt; }
+        1 => { return OpCode::PushStr; }
+        2 => { return OpCode::LoadLocal; }
+        3 => { return OpCode::StoreLocal; }
+        4 => { return OpCode::Pop; }
+        5 => { return OpCode::Dup; }
+        6 => { return OpCode::Add; }
+        7 => { return OpCode::Sub; }
+        8 => { return OpCode::Mul; }
+        9 => { return OpCode::Div; }
+        10 => { return OpCode::Mod; }
+        11 => { return OpCode::UDiv; }
+        12 => { return OpCode::UMod; }
+        13 => { return OpCode::BitAnd; }
+        14 => { return OpCode::BitOr; }
+        15 => { return OpCode::BitXor; }
+        16 => { return OpCode::Shl; }
+        17 => { return OpCode::Shr; }
+        18 => { return OpCode::UShr; }
+        19 => { return OpCode::Neg; }
+        20 => { return OpCode::BitNot; }
+        21 => { return OpCode::LogNot; }
+        22 => { return OpCode::Narrow; }
+        23 => { return OpCode::CmpEq; }
+        24 => { return OpCode::CmpNe; }
+        25 => { return OpCode::CmpLt; }
+        26 => { return OpCode::CmpLe; }
+        27 => { return OpCode::CmpGt; }
+        28 => { return OpCode::CmpGe; }
+        29 => { return OpCode::UCmpLt; }
+        30 => { return OpCode::UCmpLe; }
+        31 => { return OpCode::UCmpGt; }
+        32 => { return OpCode::UCmpGe; }
+        33 => { return OpCode::Jump; }
+        34 => { return OpCode::JumpIfFalse; }
+        35 => { return OpCode::JumpIfTrue; }
+        36 => { return OpCode::Call; }
+        37 => { return OpCode::CallRt; }
+        38 => { return OpCode::Ret; }
+        39 => { return OpCode::LoadField; }
+        _ => { return OpCode::StoreField; }
+    }
+}
+
+fn encode_nvb(m: IrModule, flags: int) -> bytes {
+    let b = bytes_new();
+    // Header (16 bytes): "NVBC" + version + flags + main_func_id
+    bytes_push(b, 'N');
+    bytes_push(b, 'V');
+    bytes_push(b, 'B');
+    bytes_push(b, 'C');
+    bc_emit_u32(b, NVB_VERSION);
+    bc_emit_u32(b, flags);
+    bc_emit_u32(b, m.main_func_id);
+
+    // String pool
+    bc_emit_u32(b, len(m.strings));
+    for i in 0..len(m.strings) {
+        bc_emit_str(b, m.strings[i]);
+    }
+
+    // Functions
+    bc_emit_u32(b, len(m.funcs));
+    for fi in 0..len(m.funcs) {
+        let f = m.funcs[fi];
+        bc_emit_str(b, f.name);
+        bc_emit_u32(b, f.param_count);
+        bc_emit_u32(b, f.local_count);
+        bc_emit_u32(b, len(f.ops));
+        for ip in 0..len(f.ops) {
+            let op = f.ops[ip];
+            bytes_push(b, op.code as int);
+            let k = bc_op_kind(op.code);
+            if k == 3 {
+                bc_emit_i64(b, op.arg0);
+            } else if k == 1 {
+                bc_emit_u32(b, op.arg0);
+            } else if k == 2 {
+                bc_emit_u32(b, op.arg0);
+                bc_emit_u32(b, op.arg1);
+            }
+        }
+    }
+
+    // Embedded tests
+    bc_emit_u32(b, len(m.tests));
+    for ti in 0..len(m.tests) {
+        let t = m.tests[ti];
+        bc_emit_str(b, t.name);
+        bc_emit_u32(b, t.func_id);
+    }
+
+    // Trailing 32-bit FNV-1a integrity checksum
+    let cksum = bc_fnv1a_bytes(b, bytes_len(b));
+    bc_emit_u32(b, cksum);
+    return b;
+}
+
+struct BcReader {
+    data: str,
+    pos: int,
+    end: int,
+    err: str,
+}
+
+fn bcr_fail(r: BcReader, msg: str) {
+    if len(r.err) == 0 {
+        r.err = msg;
+    }
+}
+
+fn bcr_u8(r: BcReader) -> int {
+    if r.pos + 1 > r.end {
+        bcr_fail(r, "unexpected EOF reading byte");
+        return 0;
+    }
+    let v = r.data[r.pos];
+    r.pos += 1;
+    return v;
+}
+
+fn bcr_u32(r: BcReader) -> int {
+    if r.pos + 4 > r.end {
+        bcr_fail(r, "unexpected EOF reading u32");
+        return 0;
+    }
+    let b0 = r.data[r.pos];
+    let b1 = r.data[r.pos + 1];
+    let b2 = r.data[r.pos + 2];
+    let b3 = r.data[r.pos + 3];
+    r.pos += 4;
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+fn bcr_i32(r: BcReader) -> int {
+    let u = bcr_u32(r);
+    return (u as i32) as int;
+}
+
+fn bcr_i64(r: BcReader) -> int {
+    if r.pos + 8 > r.end {
+        bcr_fail(r, "unexpected EOF reading i64");
+        return 0;
+    }
+    let lo = bcr_u32(r);
+    let hi = bcr_u32(r);
+    return lo | (hi << 32);
+}
+
+fn bcr_str(r: BcReader) -> str {
+    let n = bcr_u32(r);
+    if len(r.err) > 0 { return ""; }
+    if n < 0 || r.pos + n > r.end {
+        bcr_fail(r, "string length out of bounds");
+        return "";
+    }
+    let s = str_slice(r.data, r.pos, r.pos + n);
+    r.pos += n;
+    return s;
+}
+
+fn is_nvb_magic(raw: str) -> bool {
+    return len(raw) >= 4 && raw[0] == 'N' && raw[1] == 'V' && raw[2] == 'B' && raw[3] == 'C';
+}
+
+fn bc_rt_expected_argc(rt_id: int) -> int {
+    if rt_id == 14 || rt_id == 20 || rt_id == 31 || rt_id == 34 || rt_id == 36 { return 0; }
+    if rt_id == 10 || rt_id == 19 || rt_id == 24 { return 3; }
+    if rt_id == 7 || rt_id == 8 || rt_id == 9 || rt_id == 16 || rt_id == 18 || rt_id == 22 || rt_id == 23 || rt_id == 25 || rt_id == 29 || rt_id == 30 || rt_id == 35 || rt_id == 38 { return 2; }
+    return 1;
+}
+
+fn bc_op_pops(op: Op) -> int {
+    let c = op.code;
+    if c == OpCode::PushInt || c == OpCode::PushStr || c == OpCode::LoadLocal || c == OpCode::Jump {
+        return 0;
+    }
+    if c == OpCode::StoreLocal || c == OpCode::Pop || c == OpCode::Dup || c == OpCode::Neg || c == OpCode::BitNot || c == OpCode::LogNot || c == OpCode::Narrow || c == OpCode::JumpIfFalse || c == OpCode::JumpIfTrue || c == OpCode::Ret || c == OpCode::LoadField {
+        return 1;
+    }
+    if c == OpCode::Call || c == OpCode::CallRt {
+        return op.arg1;
+    }
+    // Binary ops, comparisons, StoreField pop 2
+    return 2;
+}
+
+fn bc_op_pushes(op: Op) -> int {
+    let c = op.code;
+    if c == OpCode::StoreLocal || c == OpCode::Pop || c == OpCode::Jump || c == OpCode::JumpIfFalse || c == OpCode::JumpIfTrue || c == OpCode::Ret || c == OpCode::StoreField {
+        return 0;
+    }
+    if c == OpCode::Dup {
+        return 2;
+    }
+    return 1;
+}
+
+fn verify_ir_module(m: IrModule) -> str {
+    let nfuncs = len(m.funcs);
+    let nstrs = len(m.strings);
+
+    if m.main_func_id != -1 {
+        if m.main_func_id < 0 || m.main_func_id >= nfuncs {
+            return "invalid main_func_id (" + int_to_str(m.main_func_id) + ")";
+        }
+        if m.funcs[m.main_func_id].param_count != 0 {
+            return "main function must take 0 parameters";
+        }
+    }
+
+    for ti in 0..len(m.tests) {
+        let t = m.tests[ti];
+        if t.func_id < 0 || t.func_id >= nfuncs {
+            return "test '" + t.name + "' references invalid func_id";
+        }
+        if m.funcs[t.func_id].param_count != 0 {
+            return "test '" + t.name + "' function must take 0 parameters";
+        }
+    }
+
+    for fi in 0..nfuncs {
+        let f = m.funcs[fi];
+        let nops = len(f.ops);
+        if f.param_count < 0 || f.local_count < f.param_count || f.local_count > 65536 {
+            return "fn #" + int_to_str(fi) + " invalid param/local count";
+        }
+        if nops <= 0 {
+            return "fn #" + int_to_str(fi) + " has empty instruction stream";
+        }
+
+        // 1. Validate every instruction's operands
+        for ip in 0..nops {
+            let op = f.ops[ip];
+            let c = op.code;
+            if c == OpCode::PushStr {
+                if op.arg0 < 0 || op.arg0 >= nstrs {
+                    return "fn #" + int_to_str(fi) + "@" + int_to_str(ip) + ": string index out of bounds";
+                }
+            } else if c == OpCode::LoadLocal || c == OpCode::StoreLocal {
+                if op.arg0 < 0 || op.arg0 >= f.local_count {
+                    return "fn #" + int_to_str(fi) + "@" + int_to_str(ip) + ": local slot out of bounds";
+                }
+            } else if c == OpCode::Narrow {
+                if op.arg0 < 0 || op.arg0 > 5 {
+                    return "fn #" + int_to_str(fi) + "@" + int_to_str(ip) + ": invalid narrow mode";
+                }
+            } else if c == OpCode::Jump || c == OpCode::JumpIfFalse || c == OpCode::JumpIfTrue {
+                if op.arg0 < 0 || op.arg0 >= nops {
+                    return "fn #" + int_to_str(fi) + "@" + int_to_str(ip) + ": jump target out of bounds";
+                }
+            } else if c == OpCode::Call {
+                if op.arg0 < 0 || op.arg0 >= nfuncs {
+                    return "fn #" + int_to_str(fi) + "@" + int_to_str(ip) + ": call target func_id out of bounds";
+                }
+                if op.arg1 != m.funcs[op.arg0].param_count {
+                    return "fn #" + int_to_str(fi) + "@" + int_to_str(ip) + ": call arity mismatch";
+                }
+            } else if c == OpCode::CallRt {
+                if op.arg0 < 0 || op.arg0 >= RT_COUNT {
+                    return "fn #" + int_to_str(fi) + "@" + int_to_str(ip) + ": runtime id out of bounds";
+                }
+                if op.arg1 != bc_rt_expected_argc(op.arg0) {
+                    return "fn #" + int_to_str(fi) + "@" + int_to_str(ip) + ": runtime call arity mismatch";
+                }
+            } else if c == OpCode::LoadField {
+                if op.arg0 < 0 || op.arg1 < 0 || op.arg1 > 6 {
+                    return "fn #" + int_to_str(fi) + "@" + int_to_str(ip) + ": invalid LoadField operand";
+                }
+            } else if c == OpCode::StoreField {
+                if op.arg0 < 0 || (op.arg1 != 1 && op.arg1 != 2 && op.arg1 != 4 && op.arg1 != 8) {
+                    return "fn #" + int_to_str(fi) + "@" + int_to_str(ip) + ": invalid StoreField operand";
+                }
+            }
+        }
+
+        // 2. Abstract operand-stack depth & control-flow verification (JVM/Wasm style)
+        let known: [int] = [];
+        let depth: [int] = [];
+        for i in 0..nops {
+            push(known, 0);
+            push(depth, 0);
+        }
+        known[0] = 1;
+        depth[0] = 0;
+
+        let changed = true;
+        while changed {
+            changed = false;
+            for ip in 0..nops {
+                if known[ip] == 0 { continue; }
+                let d = depth[ip];
+                let op = f.ops[ip];
+                let pops = bc_op_pops(op);
+                if d < pops {
+                    return "fn #" + int_to_str(fi) + "@" + int_to_str(ip) + ": operand stack underflow";
+                }
+                let next_d = d - pops + bc_op_pushes(op);
+                if next_d < 0 || next_d > 4096 {
+                    return "fn #" + int_to_str(fi) + "@" + int_to_str(ip) + ": operand stack overflow";
+                }
+                let c = op.code;
+                if c == OpCode::Jump {
+                    let t = op.arg0;
+                    if t < 0 || t >= nops {
+                        return "fn #" + int_to_str(fi) + "@" + int_to_str(ip) + ": reachable jump falls off end";
+                    }
+                    if known[t] == 0 {
+                        known[t] = 1;
+                        depth[t] = next_d;
+                        changed = true;
+                    } else if depth[t] != next_d {
+                        return "fn #" + int_to_str(fi) + "@" + int_to_str(t) + ": inconsistent stack height at jump target";
+                    }
+                } else if c == OpCode::JumpIfFalse || c == OpCode::JumpIfTrue {
+                    let t = op.arg0;
+                    if t < 0 || t >= nops {
+                        return "fn #" + int_to_str(fi) + "@" + int_to_str(ip) + ": reachable branch falls off end";
+                    }
+                    if known[t] == 0 {
+                        known[t] = 1;
+                        depth[t] = next_d;
+                        changed = true;
+                    } else if depth[t] != next_d {
+                        return "fn #" + int_to_str(fi) + "@" + int_to_str(t) + ": inconsistent stack height at branch target";
+                    }
+                    if ip + 1 >= nops {
+                        return "fn #" + int_to_str(fi) + "@" + int_to_str(ip) + ": branch falls off end of function";
+                    }
+                    if known[ip + 1] == 0 {
+                        known[ip + 1] = 1;
+                        depth[ip + 1] = next_d;
+                        changed = true;
+                    } else if depth[ip + 1] != next_d {
+                        return "fn #" + int_to_str(fi) + "@" + int_to_str(ip + 1) + ": inconsistent stack height after branch";
+                    }
+                } else if c == OpCode::Ret {
+                    // Terminates cleanly
+                } else {
+                    if ip + 1 >= nops {
+                        return "fn #" + int_to_str(fi) + "@" + int_to_str(ip) + ": control falls off end without Ret";
+                    }
+                    if known[ip + 1] == 0 {
+                        known[ip + 1] = 1;
+                        depth[ip + 1] = next_d;
+                        changed = true;
+                    } else if depth[ip + 1] != next_d {
+                        return "fn #" + int_to_str(fi) + "@" + int_to_str(ip + 1) + ": inconsistent stack height at merge";
+                    }
+                }
+            }
+        }
+    }
+
+    return "";
+}
+
+struct BcLoadResult {
+    ok: bool,
+    err: str,
+    flags: int,
+    module: IrModule,
+}
+
+fn bc_empty_module() -> IrModule {
+    return IrModule { strings: [], funcs: [], tests: [], main_func_id: -1 };
+}
+
+fn decode_and_verify_nvb(raw: str) -> BcLoadResult {
+    let total = len(raw);
+    if total < 20 {
+        return BcLoadResult { ok: false, err: "bytecode file too small (< 20 bytes)", flags: 0, module: bc_empty_module() };
+    }
+    if !is_nvb_magic(raw) {
+        return BcLoadResult { ok: false, err: "invalid NVBC magic header", flags: 0, module: bc_empty_module() };
+    }
+
+    // Verify FNV-1a checksum before parsing body
+    let body_len = total - 4;
+    let expect_ck = raw[body_len] | (raw[body_len + 1] << 8) | (raw[body_len + 2] << 16) | (raw[body_len + 3] << 24);
+    let actual_ck = bc_fnv1a_str(raw, body_len);
+    if expect_ck != actual_ck {
+        return BcLoadResult { ok: false, err: "bytecode checksum mismatch (file corrupted or tampered)", flags: 0, module: bc_empty_module() };
+    }
+
+    let r = BcReader { data: raw, pos: 4, end: body_len, err: "" };
+    let ver = bcr_u32(r);
+    if ver != NVB_VERSION {
+        return BcLoadResult { ok: false, err: "unsupported NVBC version " + int_to_str(ver), flags: 0, module: bc_empty_module() };
+    }
+    let flags = bcr_u32(r);
+    let main_id = bcr_i32(r);
+
+    // String pool
+    let scnt = bcr_u32(r);
+    if len(r.err) > 0 || scnt < 0 || scnt > 1000000 {
+        return BcLoadResult { ok: false, err: "invalid string pool count", flags: 0, module: bc_empty_module() };
+    }
+    let strings: [str] = [];
+    for i in 0..scnt {
+        push(strings, bcr_str(r));
+        if len(r.err) > 0 {
+            return BcLoadResult { ok: false, err: r.err, flags: 0, module: bc_empty_module() };
+        }
+    }
+
+    // Functions
+    let fcnt = bcr_u32(r);
+    if len(r.err) > 0 || fcnt < 0 || fcnt > 1000000 {
+        return BcLoadResult { ok: false, err: "invalid function count", flags: 0, module: bc_empty_module() };
+    }
+    let funcs: [IrFunc] = [];
+    for fi in 0..fcnt {
+        let fname = bcr_str(r);
+        let pcnt = bcr_u32(r);
+        let lcnt = bcr_u32(r);
+        let ocnt = bcr_u32(r);
+        if len(r.err) > 0 || ocnt < 0 || ocnt > 10000000 {
+            return BcLoadResult { ok: false, err: "invalid function header in fn #" + int_to_str(fi), flags: 0, module: bc_empty_module() };
+        }
+        let ops: [Op] = [];
+        for ip in 0..ocnt {
+            let op_b = bcr_u8(r);
+            if len(r.err) > 0 {
+                return BcLoadResult { ok: false, err: r.err, flags: 0, module: bc_empty_module() };
+            }
+            if op_b < 0 || op_b > NVB_MAX_OP {
+                return BcLoadResult { ok: false, err: "invalid opcode " + int_to_str(op_b) + " in fn #" + int_to_str(fi), flags: 0, module: bc_empty_module() };
+            }
+            let code = bc_opcode_from_int(op_b);
+            let k = bc_op_kind(code);
+            let a0 = 0;
+            let a1 = 0;
+            if k == 3 {
+                a0 = bcr_i64(r);
+            } else if k == 1 {
+                a0 = bcr_i32(r);
+            } else if k == 2 {
+                a0 = bcr_i32(r);
+                a1 = bcr_i32(r);
+            }
+            if len(r.err) > 0 {
+                return BcLoadResult { ok: false, err: r.err, flags: 0, module: bc_empty_module() };
+            }
+            push(ops, Op { code: code, arg0: a0, arg1: a1 });
+        }
+        push(funcs, IrFunc {
+            name: fname,
+            param_count: pcnt,
+            local_count: lcnt,
+            ops: ops,
+        });
+    }
+
+    // Embedded tests
+    let tcnt = bcr_u32(r);
+    if len(r.err) > 0 || tcnt < 0 || tcnt > 100000 {
+        return BcLoadResult { ok: false, err: "invalid test count", flags: 0, module: bc_empty_module() };
+    }
+    let tests: [IrTest] = [];
+    for ti in 0..tcnt {
+        let tname = bcr_str(r);
+        let fid = bcr_i32(r);
+        if len(r.err) > 0 {
+            return BcLoadResult { ok: false, err: r.err, flags: 0, module: bc_empty_module() };
+        }
+        push(tests, IrTest { name: tname, func_id: fid });
+    }
+
+    if r.pos != r.end {
+        return BcLoadResult { ok: false, err: "unexpected trailing bytes in bytecode file", flags: 0, module: bc_empty_module() };
+    }
+
+    let m = IrModule {
+        strings: strings,
+        funcs: funcs,
+        tests: tests,
+        main_func_id: main_id,
+    };
+    let verr = verify_ir_module(m);
+    if len(verr) > 0 {
+        return BcLoadResult { ok: false, err: "bytecode verification failed: " + verr, flags: 0, module: bc_empty_module() };
+    }
+
+    return BcLoadResult { ok: true, err: "", flags: flags, module: m };
+}

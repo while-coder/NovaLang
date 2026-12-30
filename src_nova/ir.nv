@@ -226,6 +226,13 @@ fn lower(prog: Program, info: CheckedInfo) -> IrModule {
         let ends_ret = false;
         if len(l.ops) > 0 && l.ops[len(l.ops) - 1].code == OpCode::Ret {
             ends_ret = true;
+            for oi in 0..len(l.ops) {
+                let oc = l.ops[oi].code;
+                if (oc == OpCode::Jump || oc == OpCode::JumpIfFalse || oc == OpCode::JumpIfTrue) && l.ops[oi].arg0 >= len(l.ops) {
+                    ends_ret = false;
+                    break;
+                }
+            }
         }
         if !ends_ret {
             l_emit(l, OpCode::PushInt, 0, 0);
@@ -256,6 +263,13 @@ fn lower(prog: Program, info: CheckedInfo) -> IrModule {
         let ends_ret = false;
         if len(l.ops) > 0 && l.ops[len(l.ops) - 1].code == OpCode::Ret {
             ends_ret = true;
+            for oi in 0..len(l.ops) {
+                let oc = l.ops[oi].code;
+                if (oc == OpCode::Jump || oc == OpCode::JumpIfFalse || oc == OpCode::JumpIfTrue) && l.ops[oi].arg0 >= len(l.ops) {
+                    ends_ret = false;
+                    break;
+                }
+            }
         }
         if !ends_ret {
             l_emit(l, OpCode::PushInt, 0, 0);

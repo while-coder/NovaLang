@@ -52,6 +52,46 @@ $direct_out = (& $stage2 jit tests\smoke.nv meta_ok) -join "`n"
 if ($meta_out -ne $direct_out) { throw "Meta-Interp->JIT mismatch!" }
 Write-Host "PASS: Stage2 Interp(novac) -> JIT(smoke.nv) matches direct JIT!"
 
+Write-Host "`n=== 4b. Portable Bytecode (.nvb): Pack, Verify, Interp, JIT, Test, Sourceless AOT & Security ==="
+& $stage2 pack tests\fixed_and_compact.nv -o build\fc.nvb | Out-Null
+& $stage2 pack tests\full_runtime.nv -o build\fr.nvb | Out-Null
+& $stage2 aot  tests\inline_tests.nv --target nvb -o build\inline.nvb | Out-Null
+& $stage2 pack src_nova\main.nv -o build\nova.nvb | Out-Null
+& $stage2 check build\nova.nvb | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "nova check build\nova.nvb failed!" }
+
+$fc_nvb_i = (& $stage2 interp build\fc.nvb) -join "`n"
+$fc_nvb_j = (& $stage2 jit    build\fc.nvb) -join "`n"
+& $stage2 aot build\fc.nvb -o build\fc_from_nvb.exe
+$fc_nvb_a = (& .\build\fc_from_nvb.exe) -join "`n"
+if ($fc_nvb_i -ne $fc_interp -or $fc_nvb_j -ne $fc_interp -or $fc_nvb_a -ne $fc_interp) {
+    throw ".nvb parity mismatch on fixed_and_compact!"
+}
+
+$fr_nvb_i = (& $stage2 interp build\fr.nvb) -join "`n"
+$fr_nvb_j = (& $stage2 jit    build\fr.nvb) -join "`n"
+if ($fr_nvb_i -ne $fr_interp -or $fr_nvb_j -ne $fr_interp) {
+    throw ".nvb parity mismatch on full_runtime!"
+}
+
+$ti_src = (& $stage2 test tests\inline_tests.nv --sandbox --fuel 50000 --mem-limit 65536 --json-diag) -join ""
+$ti_nvb = (& $stage2 test build\inline.nvb      --sandbox --fuel 50000 --mem-limit 65536 --json-diag) -join ""
+if ($ti_src -ne $ti_nvb) { throw ".nvb sandboxed test JSON mismatch!" }
+& $stage2 test build\inline.nvb --jit | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "nova test build\inline.nvb --jit failed!" }
+
+# Sourceless AOT & JIT self-hosting directly from nova.nvb!
+& $stage2 aot build\nova.nvb -o build\stage_aot_nvb.exe
+& $stage2 jit build\nova.nvb -- aot src_nova\main.nv -o build\stage_jit_nvb.exe
+$h_an = (Get-FileHash build\stage_aot_nvb.exe -Algorithm SHA256).Hash
+$h_jn = (Get-FileHash build\stage_jit_nvb.exe -Algorithm SHA256).Hash
+if ($h_an -ne $h2 -or $h_jn -ne $h2) {
+    throw ".nvb self-hosting mismatch (aot=$h_an, jit=$h_jn, stage2=$h2)!"
+}
+python tests\test_nvb_security.py $stage2
+if ($LASTEXITCODE -ne 0) { throw ".nvb security verifier tests failed!" }
+Write-Host "PASS: .nvb pack/interp/jit/test/sourceless-AOT/JIT-self-host bit-identical ($h2) & verifier hardened!"
+
 Write-Host "`n=== 5. Track 4 Differential Fuzzer (40 Random Programs x 4 Engines) ==="
 python tests\fuzz_diff.py $stage2 40
 if ($LASTEXITCODE -ne 0) { throw "Differential fuzzer failed!" }
