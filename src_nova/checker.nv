@@ -1,0 +1,1034 @@
+import "token.nv";
+import "ast.nv";
+
+const TY_INT: int = 0;
+const TY_BOOL: int = 1;
+const TY_STR: int = 2;
+const TY_BYTES: int = 3;
+const TY_VOID: int = 4;
+const TY_I8: int = 5;
+const TY_U8: int = 6;
+const TY_I16: int = 7;
+const TY_U16: int = 8;
+const TY_I32: int = 9;
+const TY_U32: int = 10;
+const TY_U64: int = 11;
+
+enum SemTypeKind {
+    Int,
+    Bool,
+    Str,
+    Bytes,
+    Void,
+    I8,
+    U8,
+    I16,
+    U16,
+    I32,
+    U32,
+    U64,
+    Struct,
+    Enum,
+    Array,
+}
+
+struct SemType {
+    kind: SemTypeKind,
+    id: int,
+}
+
+struct CheckedField {
+    name: str,
+    ty: int,
+    byte_offset: int,
+    byte_size: int,
+}
+
+struct CheckedStruct {
+    name: str,
+    is_packed: bool,
+    type_id: int,
+    byte_size: int,
+    align: int,
+    fields: [CheckedField],
+}
+
+struct CheckedEnum {
+    name: str,
+    type_id: int,
+    variants: [str],
+}
+
+struct CheckedConst {
+    name: str,
+    ty: int,
+    int_val: int,
+    str_val: str,
+}
+
+struct CheckedFn {
+    name: str,
+    param_names: [str],
+    param_types: [int],
+    ret_type: int,
+}
+
+struct CheckedInfo {
+    types: [SemType],
+    structs: [CheckedStruct],
+    enums: [CheckedEnum],
+    consts: [CheckedConst],
+    funcs: [CheckedFn],
+    main_fn_id: int,
+}
+
+struct ConstEval {
+    int_val: int,
+    str_val: str,
+}
+
+struct ScopeVar {
+    name: str,
+    ty: int,
+    depth: int,
+}
+
+struct Checker {
+    prog: Program,
+    info: CheckedInfo,
+    vars: [ScopeVar],
+    scope_depth: int,
+    cur_ret_type: int,
+    loop_depth: int,
+}
+
+fn c_align_up(v: int, a: int) -> int {
+    return (v + a - 1) & (~(a - 1));
+}
+
+fn is_int_type(ty: int) -> bool {
+    return ty == TY_INT || (ty >= TY_I8 && ty <= TY_U64);
+}
+
+fn is_unsigned_type(ty: int) -> bool {
+    return ty == TY_U8 || ty == TY_U16 || ty == TY_U32 || ty == TY_U64;
+}
+
+fn narrow_mode(ty: int) -> int {
+    if ty == TY_I8 { return 0; }
+    if ty == TY_U8 { return 1; }
+    if ty == TY_I16 { return 2; }
+    if ty == TY_U16 { return 3; }
+    if ty == TY_I32 { return 4; }
+    if ty == TY_U32 { return 5; }
+    return -1;
+}
+
+fn truncate_int(val: int, ty: int) -> int {
+    if ty == TY_I8 { return (val as i8) as int; }
+    if ty == TY_U8 { return (val as u8) as int; }
+    if ty == TY_I16 { return (val as i16) as int; }
+    if ty == TY_U16 { return (val as u16) as int; }
+    if ty == TY_I32 { return (val as i32) as int; }
+    if ty == TY_U32 { return (val as u32) as int; }
+    return val;
+}
+
+fn field_load_mode(ty: int) -> int {
+    if ty == TY_I8 { return 1; }
+    if ty == TY_U8 || ty == TY_BOOL { return 2; }
+    if ty == TY_I16 { return 3; }
+    if ty == TY_U16 { return 4; }
+    if ty == TY_I32 { return 5; }
+    if ty == TY_U32 { return 6; }
+    return 0;
+}
+
+fn field_storage_size(ty: int) -> int {
+    if ty == TY_VOID { return 0; }
+    if ty == TY_BOOL || ty == TY_I8 || ty == TY_U8 { return 1; }
+    if ty == TY_I16 || ty == TY_U16 { return 2; }
+    if ty == TY_I32 || ty == TY_U32 { return 4; }
+    return 8;
+}
+
+fn field_storage_align(ty: int) -> int {
+    let sz = field_storage_size(ty);
+    if sz == 0 { return 1; }
+    return sz;
+}
+
+fn layout_size_of(info: CheckedInfo, ty: int) -> int {
+    let t = info.types[ty];
+    if t.kind == SemTypeKind::Struct {
+        return info.structs[t.id].byte_size;
+    }
+    return field_storage_size(ty);
+}
+
+fn layout_align_of(info: CheckedInfo, ty: int) -> int {
+    let t = info.types[ty];
+    if t.kind == SemTypeKind::Struct {
+        return info.structs[t.id].align;
+    }
+    return field_storage_align(ty);
+}
+
+fn type_name(info: CheckedInfo, ty: int) -> str {
+    if ty < 0 || ty >= len(info.types) {
+        return "<unknown>";
+    }
+    let t = info.types[ty];
+    if t.kind == SemTypeKind::Int { return "int"; }
+    if t.kind == SemTypeKind::Bool { return "bool"; }
+    if t.kind == SemTypeKind::Str { return "str"; }
+    if t.kind == SemTypeKind::Bytes { return "bytes"; }
+    if t.kind == SemTypeKind::Void { return "void"; }
+    if t.kind == SemTypeKind::I8 { return "i8"; }
+    if t.kind == SemTypeKind::U8 { return "u8"; }
+    if t.kind == SemTypeKind::I16 { return "i16"; }
+    if t.kind == SemTypeKind::U16 { return "u16"; }
+    if t.kind == SemTypeKind::I32 { return "i32"; }
+    if t.kind == SemTypeKind::U32 { return "u32"; }
+    if t.kind == SemTypeKind::U64 { return "u64"; }
+    if t.kind == SemTypeKind::Struct { return info.structs[t.id].name; }
+    if t.kind == SemTypeKind::Enum { return info.enums[t.id].name; }
+    if t.kind == SemTypeKind::Array { return "[" + type_name(info, t.id) + "]"; }
+    return "<unknown>";
+}
+
+fn array_of(info: CheckedInfo, elem: int) -> int {
+    for i in 0..len(info.types) {
+        let t = info.types[i];
+        if t.kind == SemTypeKind::Array && t.id == elem {
+            return i;
+        }
+    }
+    let id = len(info.types);
+    push(info.types, SemType { kind: SemTypeKind::Array, id: elem });
+    return id;
+}
+
+fn find_struct(info: CheckedInfo, name: str) -> int {
+    for i in 0..len(info.structs) {
+        if info.structs[i].name == name { return i; }
+    }
+    return -1;
+}
+
+fn find_enum(info: CheckedInfo, name: str) -> int {
+    for i in 0..len(info.enums) {
+        if info.enums[i].name == name { return i; }
+    }
+    return -1;
+}
+
+fn find_const(info: CheckedInfo, name: str) -> int {
+    for i in 0..len(info.consts) {
+        if info.consts[i].name == name { return i; }
+    }
+    return -1;
+}
+
+fn find_fn(info: CheckedInfo, name: str) -> int {
+    for i in 0..len(info.funcs) {
+        if info.funcs[i].name == name { return i; }
+    }
+    return -1;
+}
+
+fn find_field(info: CheckedInfo, struct_id: int, field_name: str) -> int {
+    let s = info.structs[struct_id];
+    for i in 0..len(s.fields) {
+        if s.fields[i].name == field_name { return i; }
+    }
+    return -1;
+}
+
+fn find_variant(info: CheckedInfo, enum_id: int, variant_name: str) -> int {
+    let e = info.enums[enum_id];
+    for i in 0..len(e.variants) {
+        if e.variants[i] == variant_name { return i; }
+    }
+    return -1;
+}
+
+fn is_builtin(name: str) -> bool {
+    match name {
+        "print" => { return true; }
+        "println" => { return true; }
+        "eprintln" => { return true; }
+        "print_int" => { return true; }
+        "println_int" => { return true; }
+        "len" => { return true; }
+        "push" => { return true; }
+        "pop" => { return true; }
+        "str_byte" => { return true; }
+        "str_slice" => { return true; }
+        "str_from_byte" => { return true; }
+        "int_to_str" => { return true; }
+        "uint_to_str" => { return true; }
+        "str_to_int" => { return true; }
+        "bytes_new" => { return true; }
+        "bytes_len" => { return true; }
+        "bytes_push" => { return true; }
+        "bytes_get" => { return true; }
+        "bytes_set" => { return true; }
+        "bytes_append" => { return true; }
+        "bytes_to_str" => { return true; }
+        "file_exists" => { return true; }
+        "read_file" => { return true; }
+        "write_file" => { return true; }
+        "write_bytes" => { return true; }
+        "args" => { return true; }
+        "set_args" => { return true; }
+        "exit" => { return true; }
+        "clock_ms" => { return true; }
+        "jit_exec" => { return true; }
+        "heap_bytes" => { return true; }
+        "assert" => { return true; }
+        _ => { return false; }
+    }
+}
+
+fn c_err(file: str, line: int, msg: str) {
+    fail_diag("type", "E_TYPE", file, line, 1, file + ":" + int_to_str(line) + ": " + msg);
+}
+
+fn check(prog: Program) -> CheckedInfo {
+    let info = CheckedInfo {
+        types: [
+            SemType { kind: SemTypeKind::Int, id: 0 },
+            SemType { kind: SemTypeKind::Bool, id: 0 },
+            SemType { kind: SemTypeKind::Str, id: 0 },
+            SemType { kind: SemTypeKind::Bytes, id: 0 },
+            SemType { kind: SemTypeKind::Void, id: 0 },
+            SemType { kind: SemTypeKind::I8, id: 0 },
+            SemType { kind: SemTypeKind::U8, id: 0 },
+            SemType { kind: SemTypeKind::I16, id: 0 },
+            SemType { kind: SemTypeKind::U16, id: 0 },
+            SemType { kind: SemTypeKind::I32, id: 0 },
+            SemType { kind: SemTypeKind::U32, id: 0 },
+            SemType { kind: SemTypeKind::U64, id: 0 },
+        ],
+        structs: [],
+        enums: [],
+        consts: [],
+        funcs: [],
+        main_fn_id: -1,
+    };
+
+    for i in 0..len(prog.enums) {
+        let e = prog.enums[i];
+        if find_enum(info, e.name) >= 0 || find_struct(info, e.name) >= 0 {
+            c_err(e.file, e.line, "duplicate type '" + e.name + "'");
+        }
+        let eid = len(info.enums);
+        let tid = len(info.types);
+        push(info.types, SemType { kind: SemTypeKind::Enum, id: eid });
+        push(info.enums, CheckedEnum { name: e.name, type_id: tid, variants: e.variants });
+    }
+
+    for i in 0..len(prog.structs) {
+        let s = prog.structs[i];
+        if find_enum(info, s.name) >= 0 || find_struct(info, s.name) >= 0 {
+            c_err(s.file, s.line, "duplicate type '" + s.name + "'");
+        }
+        let sid = len(info.structs);
+        let tid = len(info.types);
+        push(info.types, SemType { kind: SemTypeKind::Struct, id: sid });
+        push(info.structs, CheckedStruct {
+            name: s.name,
+            is_packed: s.is_packed,
+            type_id: tid,
+            byte_size: 0,
+            align: 1,
+            fields: [],
+        });
+    }
+
+    let c = Checker {
+        prog: prog,
+        info: info,
+        vars: [],
+        scope_depth: 0,
+        cur_ret_type: TY_VOID,
+        loop_depth: 0,
+    };
+
+    // Pass 2a: Resolve struct fields & compact byte layout
+    for i in 0..len(prog.structs) {
+        let sd = prog.structs[i];
+        let fields: [CheckedField] = [];
+        let offset = 0;
+        let max_align = 1;
+        for j in 0..len(sd.fields) {
+            let f = sd.fields[j];
+            let fty = resolve_type(c, f.type_node, sd.file, sd.line);
+            if fty == TY_VOID {
+                c_err(sd.file, sd.line, "struct field '" + f.name + "' cannot have void type");
+            }
+            for k in 0..len(fields) {
+                if fields[k].name == f.name {
+                    c_err(sd.file, sd.line, "duplicate field '" + f.name + "'");
+                }
+            }
+            let fsize = field_storage_size(fty);
+            let falign = 1;
+            if !sd.is_packed {
+                falign = field_storage_align(fty);
+            }
+            offset = c_align_up(offset, falign);
+            push(fields, CheckedField { name: f.name, ty: fty, byte_offset: offset, byte_size: fsize });
+            offset += fsize;
+            if falign > max_align {
+                max_align = falign;
+            }
+        }
+        c.info.structs[i].fields = fields;
+        if sd.is_packed {
+            c.info.structs[i].align = 1;
+            c.info.structs[i].byte_size = offset;
+        } else {
+            c.info.structs[i].align = max_align;
+            c.info.structs[i].byte_size = c_align_up(offset, max_align);
+        }
+    }
+
+    // Pass 2b: Consts
+    for i in 0..len(prog.consts) {
+        let cd = prog.consts[i];
+        if find_const(c.info, cd.name) >= 0 {
+            c_err(cd.file, cd.line, "duplicate const '" + cd.name + "'");
+        }
+        let cty = resolve_type(c, cd.type_node, cd.file, cd.line);
+        let ev = eval_const_expr(c, cd.expr, cty);
+        push(c.info.consts, CheckedConst {
+            name: cd.name,
+            ty: cty,
+            int_val: ev.int_val,
+            str_val: ev.str_val,
+        });
+    }
+
+    // Pass 2c: Function signatures
+    for i in 0..len(prog.funcs) {
+        let fd = prog.funcs[i];
+        if find_fn(c.info, fd.name) >= 0 {
+            c_err(fd.file, fd.line, "duplicate function '" + fd.name + "'");
+        }
+        if is_builtin(fd.name) {
+            c_err(fd.file, fd.line, "cannot redefine builtin '" + fd.name + "'");
+        }
+        let pnames: [str] = [];
+        let ptypes: [int] = [];
+        for j in 0..len(fd.params) {
+            let pm = fd.params[j];
+            let pty = resolve_type(c, pm.type_node, fd.file, fd.line);
+            if pty == TY_VOID {
+                c_err(fd.file, fd.line, "parameter '" + pm.name + "' cannot be void");
+            }
+            push(pnames, pm.name);
+            push(ptypes, pty);
+        }
+        let rty = TY_VOID;
+        if fd.ret_type >= 0 {
+            rty = resolve_type(c, fd.ret_type, fd.file, fd.line);
+        }
+        if fd.name == "main" {
+            if len(pnames) != 0 {
+                c_err(fd.file, fd.line, "main() must take 0 parameters");
+            }
+            if rty != TY_VOID && rty != TY_INT {
+                c_err(fd.file, fd.line, "main() must return void or int");
+            }
+            c.info.main_fn_id = i;
+        }
+        push(c.info.funcs, CheckedFn {
+            name: fd.name,
+            param_names: pnames,
+            param_types: ptypes,
+            ret_type: rty,
+        });
+    }
+
+    if c.info.main_fn_id < 0 && len(prog.tests) == 0 {
+        fail_diag("type", "E_NO_MAIN", "", 0, 0, "program has no 'main' function or 'test' blocks");
+    }
+
+    // Pass 3: Function bodies
+    for i in 0..len(prog.funcs) {
+        let fd = prog.funcs[i];
+        let fi = c.info.funcs[i];
+        c.vars = [];
+        c.scope_depth = 0;
+        c.cur_ret_type = fi.ret_type;
+        c.loop_depth = 0;
+
+        c_push_scope(c);
+        for j in 0..len(fi.param_names) {
+            c_define_var(c, fi.param_names[j], fi.param_types[j]);
+        }
+        let def_ret = check_stmt(c, fd.body);
+        c_pop_scope(c);
+
+        if fi.ret_type != TY_VOID && !def_ret {
+            c_err(fd.file, fd.line, "function '" + fi.name + "' does not return a value on all paths");
+        }
+    }
+
+    // Pass 3b: Test bodies
+    for i in 0..len(prog.tests) {
+        let td = prog.tests[i];
+        c.vars = [];
+        c.scope_depth = 0;
+        c.cur_ret_type = TY_VOID;
+        c.loop_depth = 0;
+        check_stmt(c, td.body);
+    }
+
+    return c.info;
+}
+
+fn resolve_type(c: Checker, type_node_id: int, file: str, line: int) -> int {
+    let tn = c.prog.types[type_node_id];
+    if tn.kind == TypeKind::Int { return TY_INT; }
+    if tn.kind == TypeKind::Bool { return TY_BOOL; }
+    if tn.kind == TypeKind::Str { return TY_STR; }
+    if tn.kind == TypeKind::Bytes { return TY_BYTES; }
+    if tn.kind == TypeKind::Void { return TY_VOID; }
+    if tn.kind == TypeKind::I8 { return TY_I8; }
+    if tn.kind == TypeKind::U8 { return TY_U8; }
+    if tn.kind == TypeKind::I16 { return TY_I16; }
+    if tn.kind == TypeKind::U16 { return TY_U16; }
+    if tn.kind == TypeKind::I32 { return TY_I32; }
+    if tn.kind == TypeKind::U32 { return TY_U32; }
+    if tn.kind == TypeKind::U64 { return TY_U64; }
+    if tn.kind == TypeKind::Array {
+        let elem = resolve_type(c, tn.elem, file, line);
+        if elem == TY_VOID {
+            c_err(file, line, "array element type cannot be void");
+        }
+        return array_of(c.info, elem);
+    }
+    let sid = find_struct(c.info, tn.name);
+    if sid >= 0 { return c.info.structs[sid].type_id; }
+    let eid = find_enum(c.info, tn.name);
+    if eid >= 0 { return c.info.enums[eid].type_id; }
+    c_err(file, line, "unknown type '" + tn.name + "'");
+    return TY_INT;
+}
+
+fn eval_const_expr(c: Checker, expr_id: int, expected_ty: int) -> ConstEval {
+    let e = c.prog.exprs[expr_id];
+    if e.kind == ExprKind::IntLit {
+        if !is_int_type(expected_ty) { c_err(e.file, e.line, "const type mismatch"); }
+        return ConstEval { int_val: truncate_int(e.int_val, expected_ty), str_val: "" };
+    }
+    if e.kind == ExprKind::BoolLit {
+        if expected_ty != TY_BOOL { c_err(e.file, e.line, "const type mismatch"); }
+        return ConstEval { int_val: e.int_val, str_val: "" };
+    }
+    if e.kind == ExprKind::StrLit {
+        if expected_ty != TY_STR { c_err(e.file, e.line, "const type mismatch"); }
+        return ConstEval { int_val: 0, str_val: e.str_val };
+    }
+    if e.kind == ExprKind::SizeOf {
+        if !is_int_type(expected_ty) { c_err(e.file, e.line, "const type mismatch"); }
+        let t = resolve_type(c, e.target_type, e.file, e.line);
+        return ConstEval { int_val: truncate_int(layout_size_of(c.info, t), expected_ty), str_val: "" };
+    }
+    if e.kind == ExprKind::AlignOf {
+        if !is_int_type(expected_ty) { c_err(e.file, e.line, "const type mismatch"); }
+        let t = resolve_type(c, e.target_type, e.file, e.line);
+        return ConstEval { int_val: truncate_int(layout_align_of(c.info, t), expected_ty), str_val: "" };
+    }
+    if e.kind == ExprKind::OffsetOf {
+        if !is_int_type(expected_ty) { c_err(e.file, e.line, "const type mismatch"); }
+        let sid = find_struct(c.info, e.str_val);
+        if sid < 0 { c_err(e.file, e.line, "unknown struct '" + e.str_val + "'"); }
+        let fid = find_field(c.info, sid, e.str_val2);
+        if fid < 0 { c_err(e.file, e.line, "struct has no field '" + e.str_val2 + "'"); }
+        return ConstEval { int_val: truncate_int(c.info.structs[sid].fields[fid].byte_offset, expected_ty), str_val: "" };
+    }
+    if e.kind == ExprKind::Unary {
+        let ev = eval_const_expr(c, e.left, expected_ty);
+        if e.unary_op == UnaryOp::Neg && is_int_type(expected_ty) {
+            return ConstEval { int_val: truncate_int(-ev.int_val, expected_ty), str_val: "" };
+        }
+        if e.unary_op == UnaryOp::BitNot && is_int_type(expected_ty) {
+            return ConstEval { int_val: truncate_int(~ev.int_val, expected_ty), str_val: "" };
+        }
+        if e.unary_op == UnaryOp::Not && expected_ty == TY_BOOL {
+            let nv = 0;
+            if ev.int_val == 0 { nv = 1; }
+            return ConstEval { int_val: nv, str_val: "" };
+        }
+        c_err(e.file, e.line, "invalid unary op in const");
+    }
+    if e.kind == ExprKind::Binary {
+        if !is_int_type(expected_ty) { c_err(e.file, e.line, "const binary op requires integer"); }
+        let lv = eval_const_expr(c, e.left, expected_ty).int_val;
+        let rv = eval_const_expr(c, e.right, expected_ty).int_val;
+        let uns = is_unsigned_type(expected_ty);
+        let res = 0;
+        if e.bin_op == BinOp::Add { res = lv + rv; }
+        else if e.bin_op == BinOp::Sub { res = lv - rv; }
+        else if e.bin_op == BinOp::Mul { res = lv * rv; }
+        else if e.bin_op == BinOp::Div {
+            if uns { res = ((lv as u64) / (rv as u64)) as int; } else { res = lv / rv; }
+        }
+        else if e.bin_op == BinOp::Mod {
+            if uns { res = ((lv as u64) % (rv as u64)) as int; } else { res = lv % rv; }
+        }
+        else if e.bin_op == BinOp::BitAnd { res = lv & rv; }
+        else if e.bin_op == BinOp::BitOr { res = lv | rv; }
+        else if e.bin_op == BinOp::BitXor { res = lv ^ rv; }
+        else if e.bin_op == BinOp::Shl { res = lv << rv; }
+        else if e.bin_op == BinOp::Shr {
+            if uns { res = ((lv as u64) >> (rv as u64)) as int; } else { res = lv >> rv; }
+        }
+        else { c_err(e.file, e.line, "unsupported binary op in const"); }
+        return ConstEval { int_val: truncate_int(res, expected_ty), str_val: "" };
+    }
+    if e.kind == ExprKind::Ident {
+        let cid = find_const(c.info, e.str_val);
+        if cid < 0 { c_err(e.file, e.line, "unknown const '" + e.str_val + "'"); }
+        let cd = c.info.consts[cid];
+        if cd.ty != expected_ty { c_err(e.file, e.line, "const type mismatch"); }
+        return ConstEval { int_val: cd.int_val, str_val: cd.str_val };
+    }
+    c_err(e.file, e.line, "non-constant expression in const");
+    return ConstEval { int_val: 0, str_val: "" };
+}
+
+fn c_push_scope(c: Checker) { c.scope_depth += 1; }
+
+fn c_pop_scope(c: Checker) {
+    while len(c.vars) > 0 {
+        let top = c.vars[len(c.vars) - 1];
+        if top.depth == c.scope_depth { pop(c.vars); } else { break; }
+    }
+    c.scope_depth -= 1;
+}
+
+fn c_define_var(c: Checker, name: str, ty: int) {
+    push(c.vars, ScopeVar { name: name, ty: ty, depth: c.scope_depth });
+}
+
+fn c_lookup_var(c: Checker, name: str) -> int {
+    let i = len(c.vars) - 1;
+    while i >= 0 {
+        if c.vars[i].name == name { return c.vars[i].ty; }
+        i -= 1;
+    }
+    return -1;
+}
+
+fn check_assign_op(c: Checker, file: str, line: int, lhs_ty: int, rhs_ty: int, compound_op: int) {
+    if lhs_ty != rhs_ty {
+        c_err(file, line, "assignment type mismatch: expected " + type_name(c.info, lhs_ty) + ", got " + type_name(c.info, rhs_ty));
+    }
+    if compound_op == 1 {
+        if !is_int_type(lhs_ty) && lhs_ty != TY_STR { c_err(file, line, "'+=' requires integer or str"); }
+    } else if compound_op == 2 {
+        if !is_int_type(lhs_ty) { c_err(file, line, "'-=' requires integer"); }
+    }
+}
+
+fn check_stmt(c: Checker, stmt_id: int) -> bool {
+    let s = c.prog.stmts[stmt_id];
+    if s.kind == StmtKind::Block {
+        c_push_scope(c);
+        let returned = false;
+        for i in 0..len(s.stmts) {
+            if check_stmt(c, s.stmts[i]) { returned = true; }
+        }
+        c_pop_scope(c);
+        return returned;
+    }
+    if s.kind == StmtKind::Let {
+        let ann_ty = -1;
+        if s.type_ann >= 0 { ann_ty = resolve_type(c, s.type_ann, s.file, s.line); }
+        if ann_ty == TY_VOID { c_err(s.file, s.line, "variable cannot have void type"); }
+        let expr_ty = check_expr(c, s.expr, ann_ty);
+        if expr_ty == TY_VOID { c_err(s.file, s.line, "cannot assign void to variable '" + s.name + "'"); }
+        if ann_ty >= 0 && ann_ty != expr_ty {
+            c_err(s.file, s.line, "type mismatch in let '" + s.name + "': expected " + type_name(c.info, ann_ty) + ", got " + type_name(c.info, expr_ty));
+        }
+        c_define_var(c, s.name, expr_ty);
+        return false;
+    }
+    if s.kind == StmtKind::Assign {
+        let var_ty = c_lookup_var(c, s.name);
+        if var_ty < 0 { c_err(s.file, s.line, "undefined variable '" + s.name + "'"); }
+        let rhs_ty = check_expr(c, s.expr, var_ty);
+        check_assign_op(c, s.file, s.line, var_ty, rhs_ty, s.compound_op);
+        return false;
+    }
+    if s.kind == StmtKind::AssignField {
+        let obj_ty = check_expr(c, s.target_expr, -1);
+        let st = c.info.types[obj_ty];
+        if st.kind != SemTypeKind::Struct { c_err(s.file, s.line, "field assignment on non-struct type"); }
+        let fid = find_field(c.info, st.id, s.name);
+        if fid < 0 { c_err(s.file, s.line, "struct has no field '" + s.name + "'"); }
+        let fty = c.info.structs[st.id].fields[fid].ty;
+        let rhs_ty = check_expr(c, s.expr, fty);
+        check_assign_op(c, s.file, s.line, fty, rhs_ty, s.compound_op);
+        return false;
+    }
+    if s.kind == StmtKind::AssignIndex {
+        let arr_ty = check_expr(c, s.target_expr, -1);
+        let idx_ty = check_expr(c, s.index_expr, TY_INT);
+        if idx_ty != TY_INT { c_err(s.file, s.line, "index must be int"); }
+        let at = c.info.types[arr_ty];
+        let elem_ty = TY_INT;
+        if at.kind == SemTypeKind::Array { elem_ty = at.id; }
+        else if at.kind == SemTypeKind::Bytes { elem_ty = TY_INT; }
+        else { c_err(s.file, s.line, "cannot index-assign type " + type_name(c.info, arr_ty)); }
+        let rhs_ty = check_expr(c, s.expr, elem_ty);
+        check_assign_op(c, s.file, s.line, elem_ty, rhs_ty, s.compound_op);
+        return false;
+    }
+    if s.kind == StmtKind::If {
+        let cond_ty = check_expr(c, s.expr, TY_BOOL);
+        if cond_ty != TY_BOOL { c_err(s.file, s.line, "if condition must be bool"); }
+        let r1 = check_stmt(c, s.body);
+        let r2 = false;
+        if s.else_body >= 0 { r2 = check_stmt(c, s.else_body); }
+        return r1 && r2;
+    }
+    if s.kind == StmtKind::While {
+        let cond_ty = check_expr(c, s.expr, TY_BOOL);
+        if cond_ty != TY_BOOL { c_err(s.file, s.line, "while condition must be bool"); }
+        c.loop_depth += 1;
+        check_stmt(c, s.body);
+        c.loop_depth -= 1;
+        return false;
+    }
+    if s.kind == StmtKind::For {
+        let st_ty = check_expr(c, s.target_expr, TY_INT);
+        let en_ty = check_expr(c, s.index_expr, TY_INT);
+        if st_ty != TY_INT || en_ty != TY_INT { c_err(s.file, s.line, "for range bounds must be int"); }
+        c_push_scope(c);
+        c_define_var(c, s.name, TY_INT);
+        c.loop_depth += 1;
+        check_stmt(c, s.body);
+        c.loop_depth -= 1;
+        c_pop_scope(c);
+        return false;
+    }
+    if s.kind == StmtKind::Break || s.kind == StmtKind::Continue {
+        if c.loop_depth == 0 { c_err(s.file, s.line, "break/continue outside loop"); }
+        return false;
+    }
+    if s.kind == StmtKind::Return {
+        if s.expr < 0 {
+            if c.cur_ret_type != TY_VOID { c_err(s.file, s.line, "missing return value"); }
+        } else {
+            let ety = check_expr(c, s.expr, c.cur_ret_type);
+            if c.cur_ret_type == TY_VOID { c_err(s.file, s.line, "cannot return value from void function"); }
+            if ety != c.cur_ret_type {
+                c_err(s.file, s.line, "return type mismatch: expected " + type_name(c.info, c.cur_ret_type) + ", got " + type_name(c.info, ety));
+            }
+        }
+        return true;
+    }
+    if s.kind == StmtKind::ExprStmt {
+        check_expr(c, s.expr, -1);
+        return false;
+    }
+    if s.kind == StmtKind::Match {
+        let scr_ty = check_expr(c, s.expr, -1);
+        let sk = c.info.types[scr_ty].kind;
+        if !is_int_type(scr_ty) && sk != SemTypeKind::Bool && sk != SemTypeKind::Str && sk != SemTypeKind::Enum {
+            c_err(s.file, s.line, "cannot match on type " + type_name(c.info, scr_ty));
+        }
+        let has_wild = false;
+        let all_ret = true;
+        for i in 0..len(s.arms) {
+            let arm = s.arms[i];
+            if arm.is_wildcard {
+                has_wild = true;
+            } else {
+                let pty = check_expr(c, arm.pat_expr, scr_ty);
+                if pty != scr_ty { c_err(s.file, s.line, "match pattern type mismatch"); }
+            }
+            if !check_stmt(c, arm.body) { all_ret = false; }
+        }
+        return has_wild && all_ret;
+    }
+    return false;
+}
+
+fn is_untyped_int_lit(c: Checker, expr_id: int) -> bool {
+    let e = c.prog.exprs[expr_id];
+    if e.kind == ExprKind::IntLit { return true; }
+    if e.kind == ExprKind::Unary && e.unary_op == UnaryOp::Neg && c.prog.exprs[e.left].kind == ExprKind::IntLit {
+        return true;
+    }
+    return false;
+}
+
+fn check_expr(c: Checker, expr_id: int, expected_ty: int) -> int {
+    let e = c.prog.exprs[expr_id];
+    let ty = TY_INT;
+    if e.kind == ExprKind::IntLit {
+        if is_int_type(expected_ty) { ty = expected_ty; } else { ty = TY_INT; }
+    } else if e.kind == ExprKind::BoolLit {
+        ty = TY_BOOL;
+    } else if e.kind == ExprKind::StrLit {
+        ty = TY_STR;
+    } else if e.kind == ExprKind::SizeOf {
+        let t = resolve_type(c, e.target_type, e.file, e.line);
+        e.int_val = layout_size_of(c.info, t);
+        ty = TY_INT;
+    } else if e.kind == ExprKind::AlignOf {
+        let t = resolve_type(c, e.target_type, e.file, e.line);
+        e.int_val = layout_align_of(c.info, t);
+        ty = TY_INT;
+    } else if e.kind == ExprKind::OffsetOf {
+        let sid = find_struct(c.info, e.str_val);
+        if sid < 0 { c_err(e.file, e.line, "unknown struct '" + e.str_val + "'"); }
+        let fid = find_field(c.info, sid, e.str_val2);
+        if fid < 0 { c_err(e.file, e.line, "struct has no field '" + e.str_val2 + "'"); }
+        e.int_val = c.info.structs[sid].fields[fid].byte_offset;
+        ty = TY_INT;
+    } else if e.kind == ExprKind::Ident {
+        let vty = c_lookup_var(c, e.str_val);
+        if vty >= 0 {
+            ty = vty;
+        } else {
+            let cid = find_const(c.info, e.str_val);
+            if cid >= 0 { ty = c.info.consts[cid].ty; }
+            else { c_err(e.file, e.line, "undefined identifier '" + e.str_val + "'"); }
+        }
+    } else if e.kind == ExprKind::Unary {
+        if e.unary_op == UnaryOp::Not {
+            let inner = check_expr(c, e.left, TY_BOOL);
+            if inner != TY_BOOL { c_err(e.file, e.line, "'!' requires bool"); }
+            ty = TY_BOOL;
+        } else {
+            let exp = -1;
+            if is_int_type(expected_ty) { exp = expected_ty; }
+            let inner = check_expr(c, e.left, exp);
+            if !is_int_type(inner) { c_err(e.file, e.line, "unary operator requires integer"); }
+            ty = inner;
+        }
+    } else if e.kind == ExprKind::Binary {
+        let op = e.bin_op;
+        let exp_op = expected_ty;
+        if op == BinOp::Eq || op == BinOp::Ne || op == BinOp::Lt || op == BinOp::Le || op == BinOp::Gt || op == BinOp::Ge || op == BinOp::And || op == BinOp::Or {
+            exp_op = -1;
+        }
+        let lt = -1;
+        let rt = -1;
+        if exp_op < 0 && is_untyped_int_lit(c, e.left) && !is_untyped_int_lit(c, e.right) {
+            rt = check_expr(c, e.right, -1);
+            let le = -1;
+            if is_int_type(rt) { le = rt; }
+            lt = check_expr(c, e.left, le);
+        } else {
+            lt = check_expr(c, e.left, exp_op);
+            rt = check_expr(c, e.right, lt);
+        }
+
+        if op == BinOp::Add {
+            if is_int_type(lt) && lt == rt { ty = lt; }
+            else if lt == TY_STR && rt == TY_STR { ty = TY_STR; }
+            else { c_err(e.file, e.line, "'+' cannot be applied to " + type_name(c.info, lt) + " and " + type_name(c.info, rt)); }
+        } else if op == BinOp::Eq || op == BinOp::Ne {
+            if lt != rt { c_err(e.file, e.line, "cannot compare " + type_name(c.info, lt) + " and " + type_name(c.info, rt)); }
+            let k = c.info.types[lt].kind;
+            if !is_int_type(lt) && k != SemTypeKind::Bool && k != SemTypeKind::Str && k != SemTypeKind::Enum {
+                c_err(e.file, e.line, "cannot compare values of type " + type_name(c.info, lt));
+            }
+            ty = TY_BOOL;
+        } else if op == BinOp::Lt || op == BinOp::Le || op == BinOp::Gt || op == BinOp::Ge {
+            if !is_int_type(lt) || lt != rt { c_err(e.file, e.line, "comparison requires matching integer types"); }
+            ty = TY_BOOL;
+        } else if op == BinOp::And || op == BinOp::Or {
+            if lt != TY_BOOL || rt != TY_BOOL { c_err(e.file, e.line, "logical op requires (bool, bool)"); }
+            ty = TY_BOOL;
+        } else {
+            if !is_int_type(lt) || lt != rt { c_err(e.file, e.line, "arithmetic/bitwise op requires matching integer types"); }
+            ty = lt;
+        }
+    } else if e.kind == ExprKind::Call {
+        let callee = c.prog.exprs[e.left];
+        if callee.kind != ExprKind::Ident { c_err(e.file, e.line, "callee must be a function name"); }
+        let fname = callee.str_val;
+        if is_builtin(fname) {
+            ty = check_builtin_call(c, fname, e.args, e.file, e.line);
+        } else {
+            let fid = find_fn(c.info, fname);
+            if fid < 0 { c_err(e.file, e.line, "undefined function '" + fname + "'"); }
+            let fdef = c.info.funcs[fid];
+            if len(e.args) != len(fdef.param_types) {
+                c_err(e.file, e.line, "function '" + fname + "' wrong argument count");
+            }
+            for i in 0..len(fdef.param_types) {
+                let aty = check_expr(c, e.args[i], fdef.param_types[i]);
+                if aty != fdef.param_types[i] {
+                    c_err(e.file, e.line, "arg type mismatch in call to '" + fname + "'");
+                }
+            }
+            ty = fdef.ret_type;
+        }
+    } else if e.kind == ExprKind::Index {
+        let arr_ty = check_expr(c, e.left, -1);
+        let idx_ty = check_expr(c, e.right, TY_INT);
+        if idx_ty != TY_INT { c_err(e.file, e.line, "index must be int"); }
+        let at = c.info.types[arr_ty];
+        if at.kind == SemTypeKind::Array { ty = at.id; }
+        else if at.kind == SemTypeKind::Bytes || at.kind == SemTypeKind::Str { ty = TY_INT; }
+        else { c_err(e.file, e.line, "cannot index into type " + type_name(c.info, arr_ty)); }
+    } else if e.kind == ExprKind::Field {
+        let obj_ty = check_expr(c, e.left, -1);
+        let st = c.info.types[obj_ty];
+        if st.kind != SemTypeKind::Struct { c_err(e.file, e.line, "field access on non-struct type"); }
+        let fid = find_field(c.info, st.id, e.str_val);
+        if fid < 0 { c_err(e.file, e.line, "struct has no field '" + e.str_val + "'"); }
+        ty = c.info.structs[st.id].fields[fid].ty;
+    } else if e.kind == ExprKind::StructLit {
+        let sid = find_struct(c.info, e.str_val);
+        if sid < 0 { c_err(e.file, e.line, "unknown struct '" + e.str_val + "'"); }
+        let sdef = c.info.structs[sid];
+        if len(e.field_names) != len(sdef.fields) {
+            c_err(e.file, e.line, "struct '" + e.str_val + "' field count mismatch");
+        }
+        let seen: [bool] = [];
+        for i in 0..len(sdef.fields) { push(seen, false); }
+        for i in 0..len(e.field_names) {
+            let fid = find_field(c.info, sid, e.field_names[i]);
+            if fid < 0 { c_err(e.file, e.line, "struct '" + e.str_val + "' has no field '" + e.field_names[i] + "'"); }
+            if seen[fid] { c_err(e.file, e.line, "duplicate field '" + e.field_names[i] + "'"); }
+            seen[fid] = true;
+            let fty = sdef.fields[fid].ty;
+            let vty = check_expr(c, e.args[i], fty);
+            if vty != fty { c_err(e.file, e.line, "field '" + e.field_names[i] + "' type mismatch"); }
+        }
+        ty = sdef.type_id;
+    } else if e.kind == ExprKind::ArrayLit {
+        if len(e.args) == 0 {
+            if expected_ty >= 0 && c.info.types[expected_ty].kind == SemTypeKind::Array {
+                ty = expected_ty;
+            } else {
+                c_err(e.file, e.line, "cannot infer type of empty array literal '[]'");
+            }
+        } else {
+            let exp_elem = -1;
+            if expected_ty >= 0 && c.info.types[expected_ty].kind == SemTypeKind::Array {
+                exp_elem = c.info.types[expected_ty].id;
+            }
+            let first_ty = check_expr(c, e.args[0], exp_elem);
+            if first_ty == TY_VOID { c_err(e.file, e.line, "array elements cannot be void"); }
+            for i in 1..len(e.args) {
+                let ety = check_expr(c, e.args[i], first_ty);
+                if ety != first_ty { c_err(e.file, e.line, "array element type mismatch"); }
+            }
+            ty = array_of(c.info, first_ty);
+        }
+    } else if e.kind == ExprKind::EnumVariant {
+        let eid = find_enum(c.info, e.str_val);
+        if eid < 0 { c_err(e.file, e.line, "unknown enum '" + e.str_val + "'"); }
+        let vid = find_variant(c.info, eid, e.str_val2);
+        if vid < 0 { c_err(e.file, e.line, "enum '" + e.str_val + "' has no variant '" + e.str_val2 + "'"); }
+        ty = c.info.enums[eid].type_id;
+    } else if e.kind == ExprKind::Cast {
+        let src_ty = check_expr(c, e.left, -1);
+        let dst_ty = resolve_type(c, e.target_type, e.file, e.line);
+        let sk = c.info.types[src_ty].kind;
+        let dk = c.info.types[dst_ty].kind;
+        let src_sc = is_int_type(src_ty) || sk == SemTypeKind::Bool || sk == SemTypeKind::Enum;
+        let dst_sc = is_int_type(dst_ty) || dk == SemTypeKind::Bool || dk == SemTypeKind::Enum;
+        if !src_sc || !dst_sc { c_err(e.file, e.line, "invalid cast"); }
+        ty = dst_ty;
+    }
+    e.resolved_type = ty;
+    return ty;
+}
+
+fn expect_argc(name: str, call_args: [int], expected: int, file: str, line: int) {
+    if len(call_args) != expected { c_err(file, line, "builtin '" + name + "' wrong argument count"); }
+}
+
+fn check_arg(c: Checker, name: str, expr_id: int, expected: int, file: str, line: int) {
+    let got = check_expr(c, expr_id, expected);
+    if got != expected {
+        c_err(file, line, "builtin '" + name + "' expected " + type_name(c.info, expected) + ", got " + type_name(c.info, got));
+    }
+}
+
+fn check_builtin_call(c: Checker, name: str, call_args: [int], file: str, line: int) -> int {
+    if name == "print" || name == "println" || name == "eprintln" {
+        expect_argc(name, call_args, 1, file, line); check_arg(c, name, call_args[0], TY_STR, file, line); return TY_VOID;
+    }
+    if name == "print_int" || name == "println_int" || name == "exit" {
+        expect_argc(name, call_args, 1, file, line); check_arg(c, name, call_args[0], TY_INT, file, line); return TY_VOID;
+    }
+    if name == "len" {
+        expect_argc(name, call_args, 1, file, line);
+        let t = check_expr(c, call_args[0], -1);
+        let k = c.info.types[t].kind;
+        if k != SemTypeKind::Str && k != SemTypeKind::Array && k != SemTypeKind::Bytes {
+            c_err(file, line, "len() expects str, array, or bytes");
+        }
+        return TY_INT;
+    }
+    if name == "push" {
+        expect_argc(name, call_args, 2, file, line);
+        let arr_ty = check_expr(c, call_args[0], -1);
+        if c.info.types[arr_ty].kind != SemTypeKind::Array { c_err(file, line, "push() expects array"); }
+        check_arg(c, name, call_args[1], c.info.types[arr_ty].id, file, line);
+        return TY_VOID;
+    }
+    if name == "pop" {
+        expect_argc(name, call_args, 1, file, line);
+        let arr_ty = check_expr(c, call_args[0], -1);
+        if c.info.types[arr_ty].kind != SemTypeKind::Array { c_err(file, line, "pop() expects array"); }
+        return c.info.types[arr_ty].id;
+    }
+    if name == "str_byte" {
+        expect_argc(name, call_args, 2, file, line); check_arg(c, name, call_args[0], TY_STR, file, line); check_arg(c, name, call_args[1], TY_INT, file, line); return TY_INT;
+    }
+    if name == "str_slice" {
+        expect_argc(name, call_args, 3, file, line); check_arg(c, name, call_args[0], TY_STR, file, line); check_arg(c, name, call_args[1], TY_INT, file, line); check_arg(c, name, call_args[2], TY_INT, file, line); return TY_STR;
+    }
+    if name == "str_from_byte" || name == "int_to_str" {
+        expect_argc(name, call_args, 1, file, line); check_arg(c, name, call_args[0], TY_INT, file, line); return TY_STR;
+    }
+    if name == "uint_to_str" {
+        expect_argc(name, call_args, 1, file, line); check_arg(c, name, call_args[0], TY_U64, file, line); return TY_STR;
+    }
+    if name == "str_to_int" {
+        expect_argc(name, call_args, 1, file, line); check_arg(c, name, call_args[0], TY_STR, file, line); return TY_INT;
+    }
+    if name == "bytes_new" { expect_argc(name, call_args, 0, file, line); return TY_BYTES; }
+    if name == "bytes_len" { expect_argc(name, call_args, 1, file, line); check_arg(c, name, call_args[0], TY_BYTES, file, line); return TY_INT; }
+    if name == "bytes_push" { expect_argc(name, call_args, 2, file, line); check_arg(c, name, call_args[0], TY_BYTES, file, line); check_arg(c, name, call_args[1], TY_INT, file, line); return TY_VOID; }
+    if name == "bytes_get" { expect_argc(name, call_args, 2, file, line); check_arg(c, name, call_args[0], TY_BYTES, file, line); check_arg(c, name, call_args[1], TY_INT, file, line); return TY_INT; }
+    if name == "bytes_set" { expect_argc(name, call_args, 3, file, line); check_arg(c, name, call_args[0], TY_BYTES, file, line); check_arg(c, name, call_args[1], TY_INT, file, line); check_arg(c, name, call_args[2], TY_INT, file, line); return TY_VOID; }
+    if name == "bytes_append" { expect_argc(name, call_args, 2, file, line); check_arg(c, name, call_args[0], TY_BYTES, file, line); check_arg(c, name, call_args[1], TY_BYTES, file, line); return TY_VOID; }
+    if name == "bytes_to_str" { expect_argc(name, call_args, 1, file, line); check_arg(c, name, call_args[0], TY_BYTES, file, line); return TY_STR; }
+    if name == "file_exists" { expect_argc(name, call_args, 1, file, line); check_arg(c, name, call_args[0], TY_STR, file, line); return TY_BOOL; }
+    if name == "read_file" { expect_argc(name, call_args, 1, file, line); check_arg(c, name, call_args[0], TY_STR, file, line); return TY_STR; }
+    if name == "write_file" { expect_argc(name, call_args, 2, file, line); check_arg(c, name, call_args[0], TY_STR, file, line); check_arg(c, name, call_args[1], TY_STR, file, line); return TY_BOOL; }
+    if name == "write_bytes" { expect_argc(name, call_args, 2, file, line); check_arg(c, name, call_args[0], TY_STR, file, line); check_arg(c, name, call_args[1], TY_BYTES, file, line); return TY_BOOL; }
+    if name == "args" { expect_argc(name, call_args, 0, file, line); return array_of(c.info, TY_STR); }
+    if name == "set_args" { expect_argc(name, call_args, 1, file, line); check_arg(c, name, call_args[0], array_of(c.info, TY_STR), file, line); return TY_VOID; }
+    if name == "clock_ms" || name == "heap_bytes" { expect_argc(name, call_args, 0, file, line); return TY_INT; }
+    if name == "jit_exec" { expect_argc(name, call_args, 2, file, line); check_arg(c, name, call_args[0], TY_BYTES, file, line); check_arg(c, name, call_args[1], TY_INT, file, line); return TY_INT; }
+    if name == "assert" {
+        if len(call_args) != 1 && len(call_args) != 2 {
+            c_err(file, line, "builtin 'assert' expects 1 or 2 args");
+        }
+        check_arg(c, name, call_args[0], TY_BOOL, file, line);
+        if len(call_args) == 2 {
+            check_arg(c, name, call_args[1], TY_STR, file, line);
+        }
+        return TY_VOID;
+    }
+    c_err(file, line, "unknown builtin '" + name + "'");
+    return TY_VOID;
+}

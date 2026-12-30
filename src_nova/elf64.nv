@@ -1,0 +1,928 @@
+// Standalone zero-dependency static ELF64 x86-64 AOT emitter
+// Supports:
+//   - linux-x64   (is_freebsd = false, direct Linux x86-64 syscalls)
+//   - freebsd-x64 (is_freebsd = true,  direct FreeBSD x86-64 syscalls)
+
+import "ir.nv";
+import "x64.nv";
+
+const ELF_BASE: int = 0x400000;
+const ELF_PAGE: int = 0x1000;
+
+// .data offsets inside Segment 1 (RW)
+const ELF_DATA_ARGS: int = 0x00;
+const ELF_DATA_BUMP_CUR: int = 0x08;
+const ELF_DATA_BUMP_END: int = 0x10;
+const ELF_DATA_HEAP_BYTES: int = 0x18;
+const ELF_DATA_RT_TABLE: int = 0x20;
+
+struct ElfEmitter {
+    buf: bytes,
+    is_freebsd: bool,
+    rt_offsets: [int],
+    data_fixups: [Fixup],
+    nl_fixups: [int],
+    rt_call_fixups: [Fixup],
+    rt_lea_fixups: [Fixup],
+    init_call_fixup: int,
+    main_call_fixup: int,
+    rt_init_off: int,
+}
+
+fn new_elf_emitter(is_freebsd: bool) -> ElfEmitter {
+    let offs: [int] = [];
+    for i in 0..RT_COUNT { push(offs, 0); }
+    return ElfEmitter {
+        buf: bytes_new(),
+        is_freebsd: is_freebsd,
+        rt_offsets: offs,
+        data_fixups: [],
+        nl_fixups: [],
+        rt_call_fixups: [],
+        rt_lea_fixups: [],
+        init_call_fixup: 0,
+        main_call_fixup: 0,
+        rt_init_off: 0,
+    };
+}
+
+fn ep(r: ElfEmitter) -> int { return bytes_len(r.buf); }
+
+fn e_align_up(v: int, a: int) -> int {
+    return (v + a - 1) & (~(a - 1));
+}
+
+fn e_call_rt(r: ElfEmitter, rt_id: int) {
+    e1(r.buf, 0xE8);
+    let p = ep(r);
+    emit_i32(r.buf, 0);
+    push(r.rt_call_fixups, Fixup { patch_off: p, target_id: rt_id });
+}
+
+fn e_lea_rt_rax(r: ElfEmitter, rt_id: int) {
+    e3(r.buf, 0x48, 0x8D, 0x05);
+    let p = ep(r);
+    emit_i32(r.buf, 0);
+    push(r.rt_lea_fixups, Fixup { patch_off: p, target_id: rt_id });
+}
+
+fn e_data3(r: ElfEmitter, a: int, b: int, c: int, data_off: int) {
+    e3(r.buf, a, b, c);
+    let p = ep(r);
+    emit_i32(r.buf, 0);
+    push(r.data_fixups, Fixup { patch_off: p, target_id: data_off });
+}
+
+fn e_lea_nl_rsi(r: ElfEmitter) {
+    e3(r.buf, 0x48, 0x8D, 0x35); // lea rsi, [rip + disp32]
+    let p = ep(r);
+    emit_i32(r.buf, 0);
+    push(r.nl_fixups, p);
+}
+
+fn e_jmp1(r: ElfEmitter, op0: int) -> int {
+    e1(r.buf, op0);
+    let p = ep(r);
+    emit_i32(r.buf, 0);
+    return p;
+}
+
+fn e_jmp2(r: ElfEmitter, op0: int, op1: int) -> int {
+    e2(r.buf, op0, op1);
+    let p = ep(r);
+    emit_i32(r.buf, 0);
+    return p;
+}
+
+fn e_patch_here(r: ElfEmitter, po: int) {
+    patch_i32(r.buf, po, ep(r) - (po + 4));
+}
+
+fn e_jmp_back1(r: ElfEmitter, op0: int, target: int) {
+    e1(r.buf, op0);
+    let p = ep(r);
+    emit_i32(r.buf, target - (p + 4));
+}
+
+fn e_jmp_back2(r: ElfEmitter, op0: int, op1: int, target: int) {
+    e2(r.buf, op0, op1);
+    let p = ep(r);
+    emit_i32(r.buf, target - (p + 4));
+}
+
+fn sys_num(r: ElfEmitter, linux_n: int, bsd_n: int) -> int {
+    if r.is_freebsd { return bsd_n; }
+    return linux_n;
+}
+
+fn e_syscall(r: ElfEmitter, linux_n: int, bsd_n: int) {
+    e1(r.buf, 0xB8); // mov eax, imm32
+    emit_i32(r.buf, sys_num(r, linux_n, bsd_n));
+    e2(r.buf, 0x0F, 0x05); // syscall
+}
+
+// Jump to error handler if syscall failed (Linux: rax < 0, FreeBSD: CF == 1)
+fn e_jmp_sys_err(r: ElfEmitter) -> int {
+    if r.is_freebsd {
+        return e_jmp2(r, 0x0F, 0x82); // jc (jb)
+    }
+    e3(r.buf, 0x48, 0x85, 0xC0); // test rax, rax
+    return e_jmp2(r, 0x0F, 0x88); // js
+}
+
+fn elf_emit_start(r: ElfEmitter) {
+    let b = r.buf;
+    // Kernel entry stack: [rsp] = argc, [rsp+8] = argv[0], ...
+    // mov rdi, [rsp]; lea rsi, [rsp+8]; and rsp, -16
+    e8(b, 0x48, 0x8B, 0x3C, 0x24, 0x48, 0x8D, 0x74, 0x24);
+    e5(b, 0x08, 0x48, 0x83, 0xE4, 0xF0);
+    // call rt_init(argc, argv)
+    e1(b, 0xE8);
+    r.init_call_fixup = ep(r);
+    emit_i32(b, 0);
+    // lea r15, [rip + g_rt_table]
+    e_data3(r, 0x4C, 0x8D, 0x3D, ELF_DATA_RT_TABLE);
+    // call user_main
+    e1(b, 0xE8);
+    r.main_call_fixup = ep(r);
+    emit_i32(b, 0);
+    // exit_group(rax) / exit(rax)
+    e3(b, 0x48, 0x89, 0xC7); // mov rdi, rax
+    e_syscall(r, 231, 1);
+}
+
+fn elf_emit_rt_init(r: ElfEmitter) {
+    let b = r.buf;
+    r.rt_init_off = ep(r);
+    // rdi = argc, rsi = argv
+    // K=5: push rbx, r12, r13, r14, rbp (8+40=48, 16-byte aligned!)
+    e8(b, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x55);
+    e6(b, 0x48, 0x89, 0xFB, 0x49, 0x89, 0xF4); // rbx = argc, r12 = argv
+
+    // Populate g_rt_table[0..RT_COUNT]
+    e_data3(r, 0x4C, 0x8D, 0x2D, ELF_DATA_RT_TABLE); // lea r13, [rip+g_rt_table]
+    for i in 0..RT_COUNT {
+        e_lea_rt_rax(r, i);
+        // mov [r13 + disp32], rax -> 49 89 85 disp32
+        e3(b, 0x49, 0x89, 0x85);
+        emit_i32(b, i * 8);
+    }
+
+    // g_args = rt_vec_new()
+    e_call_rt(r, RT_VEC_NEW);
+    e3(b, 0x49, 0x89, 0xC5); // r13 = g_args vec
+    e_data3(r, 0x48, 0x89, 0x05, ELF_DATA_ARGS);
+
+    // Loop r14 = 0..rbx-1: convert argv[r14] C-string into StrObj and push
+    e3(b, 0x45, 0x31, 0xF6); // xor r14d, r14d
+    let arg_loop = ep(r);
+    e3(b, 0x49, 0x39, 0xDE); // cmp r14, rbx
+    let j_arg_done = e_jmp2(r, 0x0F, 0x8D); // jge
+    // rbp = argv[r14] = [r12 + r14*8] -> REX.W(8)+X(2)+B(1)=4B; 8B 2C F4 (reg=5 rbp, SIB=11 110 100 = F4)
+    e4(b, 0x4B, 0x8B, 0x2C, 0xF4);
+    // strlen(rbp) -> rcx
+    e2(b, 0x31, 0xC9); // xor ecx, ecx
+    let slen_loop = ep(r);
+    e4(b, 0x80, 0x7C, 0x0D, 0x00); // cmp byte ptr [rbp + rcx + 0], 0
+    e1(b, 0x00);
+    let j_slen_done = e_jmp2(r, 0x0F, 0x84);
+    e3(b, 0x48, 0xFF, 0xC1); // inc rcx
+    e_jmp_back1(r, 0xE9, slen_loop);
+    e_patch_here(r, j_slen_done);
+    // Save len on stack (keep 16B aligned: push rcx; sub rsp, 8)
+    e5(b, 0x51, 0x48, 0x83, 0xEC, 0x08);
+    e4(b, 0x48, 0x8D, 0x79, 0x09); // lea rdi, [rcx + 9]
+    e_call_rt(r, RT_ALLOC);
+    e5(b, 0x48, 0x83, 0xC4, 0x08, 0x59); // add rsp, 8; pop rcx (len)
+    e3(b, 0x48, 0x89, 0x08); // mov [rax], rcx
+    // Copy rcx bytes from [rbp+r8] to [rax+r8+8]
+    e3(b, 0x45, 0x31, 0xC0); // xor r8d, r8d
+    let cp_loop = ep(r);
+    e3(b, 0x49, 0x39, 0xC8); // cmp r8, rcx
+    let j_cp_done = e_jmp2(r, 0x0F, 0x8D);
+    // mov dl, [rbp + r8 + 0] -> 42 8A 54 05 00
+    e5(b, 0x42, 0x8A, 0x54, 0x05, 0x00);
+    // mov [rax + r8 + 8], dl -> 42 88 54 00 08
+    e5(b, 0x42, 0x88, 0x54, 0x00, 0x08);
+    e3(b, 0x49, 0xFF, 0xC0);
+    e_jmp_back1(r, 0xE9, cp_loop);
+    e_patch_here(r, j_cp_done);
+    // mov byte ptr [rax + rcx + 8], 0 -> C6 44 08 08 00
+    e5(b, 0xC6, 0x44, 0x08, 0x08, 0x00);
+    // rt_vec_push(r13, rax)
+    e6(b, 0x4C, 0x89, 0xEF, 0x48, 0x89, 0xC6); // mov rdi, r13; mov rsi, rax
+    e_call_rt(r, RT_VEC_PUSH);
+    e3(b, 0x49, 0xFF, 0xC6); // inc r14
+    e_jmp_back1(r, 0xE9, arg_loop);
+
+    e_patch_here(r, j_arg_done);
+    e9(b, 0x5D, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5B, 0xC3);
+}
+
+fn elf_emit_mmap_anon(r: ElfEmitter, prot: int) {
+    // Expects rsi = size; returns rax = ptr
+    let b = r.buf;
+    let map_flags = 0x22; // Linux: MAP_PRIVATE|MAP_ANONYMOUS
+    if r.is_freebsd { map_flags = 0x1002; } // FreeBSD: MAP_PRIVATE|MAP_ANON
+    e2(b, 0x31, 0xFF); // xor edi, edi (addr=0)
+    e1(b, 0xBA); emit_i32(b, prot); // mov edx, prot
+    e2(b, 0x41, 0xBA); emit_i32(b, map_flags); // mov r10d, flags
+    e7(b, 0x49, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF); // mov r8, -1 (fd)
+    e3(b, 0x45, 0x31, 0xC9); // xor r9d, r9d (offset=0)
+    e_syscall(r, 9, 477);
+}
+
+fn elf_emit_write_common(r: ElfEmitter, is_bytes: bool) {
+    let b = r.buf;
+    // rdi = path StrObj, rsi = str_obj or bytes_obj
+    // K=3: push rbx, r12, r13 (8+24=32 aligned)
+    e5(b, 0x53, 0x41, 0x54, 0x41, 0x55);
+    e3(b, 0x4C, 0x8B, 0x26); // mov r12, [rsi] (len)
+    if is_bytes {
+        e4(b, 0x4C, 0x8B, 0x6E, 0x10); // mov r13, [rsi + 16] (data ptr)
+    } else {
+        e4(b, 0x4C, 0x8D, 0x6E, 0x08); // lea r13, [rsi + 8] (str bytes)
+    }
+    // open(path+8, O_WRONLY|O_CREAT|O_TRUNC, 0644)
+    let oflags = 0x241; // Linux: O_WRONLY(1)|O_CREAT(0x40)|O_TRUNC(0x200)
+    if r.is_freebsd { oflags = 0x601; } // FreeBSD: O_WRONLY(1)|O_CREAT(0x200)|O_TRUNC(0x400)
+    e4(b, 0x48, 0x83, 0xC7, 0x08); // add rdi, 8
+    e1(b, 0xBE); emit_i32(b, oflags); // mov esi, oflags
+    e5(b, 0xBA, 0xA4, 0x01, 0x00, 0x00); // mov edx, 0644
+    e_syscall(r, 2, 5);
+    let j_err = e_jmp_sys_err(r);
+    e3(b, 0x48, 0x89, 0xC3); // rbx = fd
+    e3(b, 0x4D, 0x85, 0xE4); // test r12, r12
+    let j_empty = e_jmp2(r, 0x0F, 0x84);
+    // write(rbx, r13, r12)
+    e9(b, 0x48, 0x89, 0xDF, 0x4C, 0x89, 0xEE, 0x4C, 0x89, 0xE2);
+    e_syscall(r, 1, 4);
+    e_patch_here(r, j_empty);
+    // close(rbx)
+    e3(b, 0x48, 0x89, 0xDF);
+    e_syscall(r, 3, 6);
+    e5(b, 0xB8, 0x01, 0x00, 0x00, 0x00); // return 1
+    e6(b, 0x41, 0x5D, 0x41, 0x5C, 0x5B, 0xC3);
+    e_patch_here(r, j_err);
+    e8(b, 0x31, 0xC0, 0x41, 0x5D, 0x41, 0x5C, 0x5B, 0xC3); // return 0
+}
+
+fn elf_emit_all_runtime(r: ElfEmitter) {
+    let b = r.buf;
+
+    // 0: RT_ALLOC(rdi = size) -> ptr (zero-header 1MB mmap bump allocator)
+    r.rt_offsets[RT_ALLOC] = ep(r);
+    e5(b, 0x53, 0x48, 0x83, 0xFF, 0x01); // push rbx; cmp rdi, 1
+    let j_sz = e_jmp2(r, 0x0F, 0x8D);
+    e5(b, 0xBF, 0x01, 0x00, 0x00, 0x00);
+    e_patch_here(r, j_sz);
+    e3(b, 0x48, 0x89, 0xFB); // mov rbx, rdi
+    e_data3(r, 0x48, 0x01, 0x1D, ELF_DATA_HEAP_BYTES);
+    e7(b, 0x48, 0x81, 0xFB, 0x00, 0x00, 0x01, 0x00); // cmp rbx, 65536
+    let j_large = e_jmp2(r, 0x0F, 0x8F);
+    e_data3(r, 0x48, 0x8B, 0x05, ELF_DATA_BUMP_CUR);
+    e4(b, 0x48, 0x8D, 0x14, 0x18); // lea rdx, [rax + rbx]
+    e_data3(r, 0x48, 0x3B, 0x15, ELF_DATA_BUMP_END);
+    let j_refill = e_jmp2(r, 0x0F, 0x87);
+    e_data3(r, 0x48, 0x89, 0x15, ELF_DATA_BUMP_CUR);
+    e2(b, 0x5B, 0xC3);
+    e_patch_here(r, j_refill);
+    e5(b, 0xBE, 0x00, 0x00, 0x10, 0x00); // mov esi, 0x100000 (1MB)
+    elf_emit_mmap_anon(r, 3); // PROT_READ|PROT_WRITE
+    e4(b, 0x48, 0x8D, 0x14, 0x18);
+    e_data3(r, 0x48, 0x89, 0x15, ELF_DATA_BUMP_CUR);
+    e7(b, 0x48, 0x8D, 0x88, 0x00, 0x00, 0x10, 0x00);
+    e_data3(r, 0x48, 0x89, 0x0D, ELF_DATA_BUMP_END);
+    e2(b, 0x5B, 0xC3);
+    e_patch_here(r, j_large);
+    e3(b, 0x48, 0x89, 0xDE); // mov rsi, rbx
+    elf_emit_mmap_anon(r, 3);
+    e2(b, 0x5B, 0xC3);
+
+    // 1: RT_PRINT(rdi = s) -> 0
+    r.rt_offsets[RT_PRINT] = ep(r);
+    e3(b, 0x48, 0x85, 0xFF);
+    let j_p1 = e_jmp2(r, 0x0F, 0x84);
+    e6(b, 0x48, 0x8B, 0x17, 0x48, 0x85, 0xD2); // mov rdx, [rdi]; test rdx, rdx
+    let j_p2 = e_jmp2(r, 0x0F, 0x84);
+    e9(b, 0x48, 0x8D, 0x77, 0x08, 0xBF, 0x01, 0x00, 0x00, 0x00); // lea rsi,[rdi+8]; mov edi, 1
+    e_syscall(r, 1, 4);
+    e_patch_here(r, j_p1); e_patch_here(r, j_p2);
+    e3(b, 0x31, 0xC0, 0xC3);
+
+    // 2: RT_PRINTLN(rdi = s) -> 0
+    r.rt_offsets[RT_PRINTLN] = ep(r);
+    e4(b, 0x48, 0x83, 0xEC, 0x08); // align stack for call
+    e_call_rt(r, RT_PRINT);
+    e5(b, 0xBF, 0x01, 0x00, 0x00, 0x00); // fd = 1
+    e_lea_nl_rsi(r);
+    e5(b, 0xBA, 0x01, 0x00, 0x00, 0x00); // len = 1
+    e_syscall(r, 1, 4);
+    e7(b, 0x31, 0xC0, 0x48, 0x83, 0xC4, 0x08, 0xC3);
+
+    // 3: RT_EPRINTLN(rdi = s) -> 0
+    r.rt_offsets[RT_EPRINTLN] = ep(r);
+    e3(b, 0x48, 0x85, 0xFF);
+    let j_ep1 = e_jmp2(r, 0x0F, 0x84);
+    e6(b, 0x48, 0x8B, 0x17, 0x48, 0x85, 0xD2);
+    let j_ep2 = e_jmp2(r, 0x0F, 0x84);
+    e9(b, 0x48, 0x8D, 0x77, 0x08, 0xBF, 0x02, 0x00, 0x00, 0x00); // fd = 2
+    e_syscall(r, 1, 4);
+    e_patch_here(r, j_ep1); e_patch_here(r, j_ep2);
+    e5(b, 0xBF, 0x02, 0x00, 0x00, 0x00);
+    e_lea_nl_rsi(r);
+    e5(b, 0xBA, 0x01, 0x00, 0x00, 0x00);
+    e_syscall(r, 1, 4);
+    e3(b, 0x31, 0xC0, 0xC3);
+
+    // 4: RT_PRINT_INT(rdi = n) -> 0
+    r.rt_offsets[RT_PRINT_INT] = ep(r);
+    e4(b, 0x48, 0x83, 0xEC, 0x08);
+    e_call_rt(r, RT_INT_TO_STR);
+    e3(b, 0x48, 0x89, 0xC7);
+    e_call_rt(r, RT_PRINT);
+    e7(b, 0x31, 0xC0, 0x48, 0x83, 0xC4, 0x08, 0xC3);
+
+    // 5: RT_PRINTLN_INT(rdi = n) -> 0
+    r.rt_offsets[RT_PRINTLN_INT] = ep(r);
+    e4(b, 0x48, 0x83, 0xEC, 0x08);
+    e_call_rt(r, RT_INT_TO_STR);
+    e3(b, 0x48, 0x89, 0xC7);
+    e_call_rt(r, RT_PRINTLN);
+    e7(b, 0x31, 0xC0, 0x48, 0x83, 0xC4, 0x08, 0xC3);
+
+    // 6: RT_STR_LEN(rdi = s) -> i64
+    r.rt_offsets[RT_STR_LEN] = ep(r);
+    e5(b, 0x31, 0xC0, 0x48, 0x85, 0xFF);
+    let j_sl = e_jmp2(r, 0x0F, 0x84);
+    e3(b, 0x48, 0x8B, 0x07); // mov rax, [rdi]
+    e_patch_here(r, j_sl);
+    e1(b, 0xC3);
+
+    // 7: RT_STR_BYTE(rdi = s, rsi = idx) -> i64
+    r.rt_offsets[RT_STR_BYTE] = ep(r);
+    e5(b, 0x31, 0xC0, 0x48, 0x85, 0xF6);
+    let j_sb1 = e_jmp2(r, 0x0F, 0x88);
+    e3(b, 0x48, 0x3B, 0x37); // cmp rsi, [rdi]
+    let j_sb2 = e_jmp2(r, 0x0F, 0x8D);
+    e6(b, 0x48, 0x0F, 0xB6, 0x44, 0x37, 0x08); // movzx rax, byte [rdi+rsi+8]
+    e_patch_here(r, j_sb1); e_patch_here(r, j_sb2);
+    e1(b, 0xC3);
+
+    // 8: RT_STR_EQ(rdi = a, rsi = b) -> 0/1
+    r.rt_offsets[RT_STR_EQ] = ep(r);
+    e6(b, 0x4C, 0x8B, 0x07, 0x4C, 0x3B, 0x06); // mov r8,[rdi]; cmp r8,[rsi]
+    let j_neq1 = e_jmp2(r, 0x0F, 0x85);
+    e3(b, 0x45, 0x31, 0xC9);
+    let eq_loop = ep(r);
+    e3(b, 0x4D, 0x39, 0xC1);
+    let j_eq_yes = e_jmp2(r, 0x0F, 0x8D);
+    e5(b, 0x42, 0x8A, 0x44, 0x0F, 0x08); // mov al, [rdi+r9+8]
+    e5(b, 0x42, 0x3A, 0x44, 0x0E, 0x08); // cmp al, [rsi+r9+8]
+    let j_neq2 = e_jmp2(r, 0x0F, 0x85);
+    e3(b, 0x49, 0xFF, 0xC1);
+    e_jmp_back1(r, 0xE9, eq_loop);
+    e_patch_here(r, j_eq_yes);
+    e6(b, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3);
+    e_patch_here(r, j_neq1); e_patch_here(r, j_neq2);
+    e3(b, 0x31, 0xC0, 0xC3);
+
+    // 9: RT_STR_CONCAT(rdi = a, rsi = b) -> str
+    r.rt_offsets[RT_STR_CONCAT] = ep(r);
+    e5(b, 0x53, 0x41, 0x54, 0x41, 0x55); // push rbx, r12, r13
+    e6(b, 0x48, 0x89, 0xFB, 0x49, 0x89, 0xF4); // rbx=a, r12=b
+    e6(b, 0x4C, 0x8B, 0x2B, 0x4D, 0x03, 0x2C); e1(b, 0x24); // mov r13,[rbx]; add r13,[r12]
+    e4(b, 0x49, 0x8D, 0x7D, 0x09); // lea rdi, [r13 + 9]
+    e_call_rt(r, RT_ALLOC);
+    e9(b, 0x4C, 0x89, 0x28, 0x4C, 0x8B, 0x03, 0x45, 0x31, 0xC9); // [rax]=r13; r8=[rbx]; r9=0
+    let ca_loop = ep(r);
+    e3(b, 0x4D, 0x39, 0xC1);
+    let j_ca_done = e_jmp2(r, 0x0F, 0x8D);
+    e5(b, 0x42, 0x8A, 0x54, 0x0B, 0x08);
+    e8(b, 0x42, 0x88, 0x54, 0x08, 0x08, 0x49, 0xFF, 0xC1);
+    e_jmp_back1(r, 0xE9, ca_loop);
+    e_patch_here(r, j_ca_done);
+    e7(b, 0x4D, 0x8B, 0x14, 0x24, 0x45, 0x31, 0xDB); // mov r10,[r12]; xor r11d,r11d
+    e5(b, 0x4A, 0x8D, 0x4C, 0x00, 0x08); // lea rcx, [rax+r8+8]
+    let cb_loop = ep(r);
+    e3(b, 0x4D, 0x39, 0xD3);
+    let j_cb_done = e_jmp2(r, 0x0F, 0x8D);
+    // mov dl, [r12 + r11 + 8] -> REX.X(2)+B(1)=43; 8A 54 1C 08
+    e9(b, 0x43, 0x8A, 0x54, 0x1C, 0x08, 0x42, 0x88, 0x14, 0x19);
+    e3(b, 0x49, 0xFF, 0xC3);
+    e_jmp_back1(r, 0xE9, cb_loop);
+    e_patch_here(r, j_cb_done);
+    // mov byte [rax + r13 + 8], 0 -> 42 C6 44 28 08 00
+    e6(b, 0x42, 0xC6, 0x44, 0x28, 0x08, 0x00);
+    e6(b, 0x41, 0x5D, 0x41, 0x5C, 0x5B, 0xC3);
+
+    // 10: RT_STR_SLICE(rdi = s, rsi = start, rdx = end) -> str
+    r.rt_offsets[RT_STR_SLICE] = ep(r);
+    e5(b, 0x53, 0x41, 0x54, 0x41, 0x55);
+    e9(b, 0x48, 0x89, 0xFB, 0x4C, 0x8B, 0x0B, 0x48, 0x85, 0xF6); // rbx=s, r9=[rbx], test rsi,rsi
+    let j_s1 = e_jmp2(r, 0x0F, 0x8D); e2(b, 0x31, 0xF6); e_patch_here(r, j_s1);
+    e3(b, 0x4C, 0x39, 0xCE); let j_s2 = e_jmp2(r, 0x0F, 0x8E); e3(b, 0x4C, 0x89, 0xCE); e_patch_here(r, j_s2);
+    e3(b, 0x48, 0x39, 0xF2); let j_e1 = e_jmp2(r, 0x0F, 0x8D); e3(b, 0x48, 0x89, 0xF2); e_patch_here(r, j_e1);
+    e3(b, 0x4C, 0x39, 0xCA); let j_e2 = e_jmp2(r, 0x0F, 0x8E); e3(b, 0x4C, 0x89, 0xCA); e_patch_here(r, j_e2);
+    e9(b, 0x49, 0x89, 0xF4, 0x49, 0x89, 0xD5, 0x49, 0x29, 0xF5); // r12=start, r13=end-start
+    e4(b, 0x49, 0x8D, 0x7D, 0x09); // lea rdi, [r13 + 9]
+    e_call_rt(r, RT_ALLOC);
+    e3(b, 0x4C, 0x89, 0x28); // [rax] = r13
+    // lea rcx, [rbx + r12 + 8] -> 4A 8D 4C 23 08
+    e8(b, 0x4A, 0x8D, 0x4C, 0x23, 0x08, 0x45, 0x31, 0xC0);
+    let sl_loop = ep(r);
+    e3(b, 0x4D, 0x39, 0xE8); // cmp r8, r13
+    let j_sl_done = e_jmp2(r, 0x0F, 0x8D);
+    e9(b, 0x42, 0x8A, 0x14, 0x01, 0x42, 0x88, 0x54, 0x00, 0x08);
+    e3(b, 0x49, 0xFF, 0xC0);
+    e_jmp_back1(r, 0xE9, sl_loop);
+    e_patch_here(r, j_sl_done);
+    e6(b, 0x42, 0xC6, 0x44, 0x28, 0x08, 0x00);
+    e6(b, 0x41, 0x5D, 0x41, 0x5C, 0x5B, 0xC3);
+
+    // 11: RT_STR_FROM_BYTE(rdi = b) -> str
+    r.rt_offsets[RT_STR_FROM_BYTE] = ep(r);
+    e9(b, 0x53, 0x48, 0x89, 0xFB, 0xBF, 0x0A, 0x00, 0x00, 0x00);
+    e_call_rt(r, RT_ALLOC);
+    e7(b, 0x48, 0xC7, 0x00, 0x01, 0x00, 0x00, 0x00);
+    e9(b, 0x88, 0x58, 0x08, 0xC6, 0x40, 0x09, 0x00, 0x5B, 0xC3);
+
+    // 12: RT_INT_TO_STR(rdi = n) -> str
+    r.rt_offsets[RT_INT_TO_STR] = ep(r);
+    e9(b, 0x53, 0x41, 0x54, 0x41, 0x55, 0x48, 0x83, 0xEC, 0x30); // K=3, S=0x30
+    e8(b, 0x48, 0x89, 0xF8, 0x4C, 0x8D, 0x6C, 0x24, 0x27); // rax=n; lea r13,[rsp+0x27]
+    e6(b, 0x45, 0x31, 0xE4, 0x48, 0x85, 0xC0); // r12=0; test rax,rax
+    let j_nz = e_jmp2(r, 0x0F, 0x85);
+    e7(b, 0x41, 0xC6, 0x45, 0x00, 0x30, 0x49, 0xFF); e1(b, 0xCD); // [r13]='0'; dec r13
+    let j_fin = e_jmp1(r, 0xE9);
+    e_patch_here(r, j_nz);
+    e3(b, 0x48, 0x85, 0xC0);
+    let j_pos = e_jmp2(r, 0x0F, 0x8D);
+    e9(b, 0x41, 0xBC, 0x01, 0x00, 0x00, 0x00, 0x48, 0xF7, 0xD8); // r12d=1; neg rax
+    e_patch_here(r, j_pos);
+    e6(b, 0x41, 0xBA, 0x0A, 0x00, 0x00, 0x00); // r10d = 10
+    let dig_loop = ep(r);
+    e8(b, 0x31, 0xD2, 0x49, 0xF7, 0xF2, 0x80, 0xC2, 0x30);
+    e7(b, 0x41, 0x88, 0x55, 0x00, 0x49, 0xFF, 0xCD); // [r13]=dl; dec r13
+    e3(b, 0x48, 0x85, 0xC0);
+    e_jmp_back2(r, 0x0F, 0x85, dig_loop);
+    e3(b, 0x45, 0x85, 0xE4);
+    let j_nm = e_jmp2(r, 0x0F, 0x84);
+    e8(b, 0x41, 0xC6, 0x45, 0x00, 0x2D, 0x49, 0xFF, 0xCD); // [r13]='-'; dec r13
+    e_patch_here(r, j_nm);
+    e_patch_here(r, j_fin);
+    e8(b, 0x48, 0x8D, 0x5C, 0x24, 0x27, 0x4C, 0x29, 0xEB); // rbx = (rsp+0x27) - r13
+    e7(b, 0x49, 0xFF, 0xC5, 0x48, 0x8D, 0x7B, 0x09); // inc r13; lea rdi,[rbx+9]
+    e_call_rt(r, RT_ALLOC);
+    e6(b, 0x48, 0x89, 0x18, 0x45, 0x31, 0xC0);
+    let i2s_cp = ep(r);
+    e3(b, 0x49, 0x39, 0xD8);
+    let j_i2s_d = e_jmp2(r, 0x0F, 0x8D);
+    // mov dl, [r13 + r8 + 0] -> 43 8A 54 05 00
+    e5(b, 0x43, 0x8A, 0x54, 0x05, 0x00);
+    e8(b, 0x42, 0x88, 0x54, 0x00, 0x08, 0x49, 0xFF, 0xC0);
+    e_jmp_back1(r, 0xE9, i2s_cp);
+    e_patch_here(r, j_i2s_d);
+    e5(b, 0xC6, 0x44, 0x18, 0x08, 0x00);
+    e4(b, 0x48, 0x83, 0xC4, 0x30);
+    e6(b, 0x41, 0x5D, 0x41, 0x5C, 0x5B, 0xC3);
+
+    // 13: RT_STR_TO_INT(rdi = s) -> i64
+    r.rt_offsets[RT_STR_TO_INT] = ep(r);
+    e7(b, 0x4C, 0x8B, 0x07, 0x4C, 0x8D, 0x4F, 0x08); // r8=[rdi], r9=rdi+8
+    e8(b, 0x45, 0x31, 0xD2, 0x45, 0x31, 0xDB, 0x31, 0xC0);
+    let s2i_ws = ep(r);
+    e3(b, 0x4D, 0x39, 0xC2); let j_e1 = e_jmp2(r, 0x0F, 0x8D);
+    e8(b, 0x43, 0x0F, 0xB6, 0x14, 0x11, 0x80, 0xFA, 0x20); let j_wa = e_jmp2(r, 0x0F, 0x84);
+    e3(b, 0x80, 0xFA, 0x09); let j_wb = e_jmp2(r, 0x0F, 0x84);
+    e3(b, 0x80, 0xFA, 0x0D); let j_wc = e_jmp2(r, 0x0F, 0x84);
+    e3(b, 0x80, 0xFA, 0x0A); let j_wd = e_jmp2(r, 0x0F, 0x85);
+    e_patch_here(r, j_wa); e_patch_here(r, j_wb); e_patch_here(r, j_wc);
+    e3(b, 0x49, 0xFF, 0xC2); e_jmp_back1(r, 0xE9, s2i_ws);
+    e_patch_here(r, j_wd);
+    e3(b, 0x80, 0xFA, 0x2D); let j_nmin = e_jmp2(r, 0x0F, 0x85);
+    e9(b, 0x41, 0xBB, 0x01, 0x00, 0x00, 0x00, 0x49, 0xFF, 0xC2);
+    let j_digs = e_jmp1(r, 0xE9);
+    e_patch_here(r, j_nmin);
+    e3(b, 0x80, 0xFA, 0x2B); let j_npls = e_jmp2(r, 0x0F, 0x85);
+    e3(b, 0x49, 0xFF, 0xC2);
+    e_patch_here(r, j_npls); e_patch_here(r, j_digs);
+    let s2i_d = ep(r);
+    e3(b, 0x4D, 0x39, 0xC2); let j_d1 = e_jmp2(r, 0x0F, 0x8D);
+    e8(b, 0x43, 0x0F, 0xB6, 0x14, 0x11, 0x80, 0xFA, 0x30); let j_d2 = e_jmp2(r, 0x0F, 0x82);
+    e3(b, 0x80, 0xFA, 0x39); let j_d3 = e_jmp2(r, 0x0F, 0x87);
+    e7(b, 0x48, 0x6B, 0xC0, 0x0A, 0x83, 0xEA, 0x30);
+    e6(b, 0x48, 0x01, 0xD0, 0x49, 0xFF, 0xC2);
+    e_jmp_back1(r, 0xE9, s2i_d);
+    e_patch_here(r, j_e1); e_patch_here(r, j_d1); e_patch_here(r, j_d2); e_patch_here(r, j_d3);
+    e3(b, 0x45, 0x85, 0xDB); let j_sr = e_jmp2(r, 0x0F, 0x84);
+    e3(b, 0x48, 0xF7, 0xD8);
+    e_patch_here(r, j_sr);
+    e1(b, 0xC3);
+
+    // 14: RT_VEC_NEW() -> vec
+    r.rt_offsets[RT_VEC_NEW] = ep(r);
+    e9(b, 0x48, 0x83, 0xEC, 0x08, 0xBF, 0x18, 0x00, 0x00, 0x00);
+    e_call_rt(r, RT_ALLOC);
+    e5(b, 0x48, 0x83, 0xC4, 0x08, 0xC3);
+
+    // 15: RT_VEC_LEN(rdi = v) -> i64
+    r.rt_offsets[RT_VEC_LEN] = ep(r);
+    e4(b, 0x48, 0x8B, 0x07, 0xC3);
+
+    // 16: RT_VEC_PUSH(rdi = v, rsi = val) -> 0
+    r.rt_offsets[RT_VEC_PUSH] = ep(r);
+    e5(b, 0x53, 0x41, 0x54, 0x41, 0x55); // push rbx, r12, r13
+    e9(b, 0x48, 0x89, 0xFB, 0x49, 0x89, 0xF4, 0x48, 0x8B, 0x03); // rbx=v, r12=val, rax=len
+    e7(b, 0x4C, 0x8B, 0x43, 0x08, 0x4C, 0x39, 0xC0); // r8=cap, cmp len, cap
+    let j_vp_st = e_jmp2(r, 0x0F, 0x8C);
+    e3(b, 0x4D, 0x85, 0xC0); let j_vp_dbl = e_jmp2(r, 0x0F, 0x85);
+    e6(b, 0x41, 0xBD, 0x08, 0x00, 0x00, 0x00); // r13d = 8
+    let j_vp_al = e_jmp1(r, 0xE9);
+    e_patch_here(r, j_vp_dbl);
+    e4(b, 0x4F, 0x8D, 0x2C, 0x00); // lea r13, [r8+r8]
+    e_patch_here(r, j_vp_al);
+    // rt_alloc(r13 * 8) -> rax
+    e8(b, 0x4A, 0x8D, 0x3C, 0xED, 0x00, 0x00, 0x00, 0x00); // lea rdi, [r13*8 + 0]
+    e_call_rt(r, RT_ALLOC);
+    // Copy old [rbx+16] (len = [rbx] qwords) -> rax
+    e7(b, 0x4C, 0x8B, 0x03, 0x4C, 0x8B, 0x4B, 0x10); // r8=len, r9=old_data
+    e3(b, 0x45, 0x31, 0xD2); // xor r10d, r10d
+    let vp_cp = ep(r);
+    e3(b, 0x4D, 0x39, 0xC2); let j_vp_cpd = e_jmp2(r, 0x0F, 0x8D);
+    // mov rdx, [r9 + r10*8] -> 4B 8B 14 D1; mov [rax + r10*8], rdx -> 4A 89 14 D0
+    e8(b, 0x4B, 0x8B, 0x14, 0xD1, 0x4A, 0x89, 0x14, 0xD0);
+    e3(b, 0x49, 0xFF, 0xC2);
+    e_jmp_back1(r, 0xE9, vp_cp);
+    e_patch_here(r, j_vp_cpd);
+    e8(b, 0x4C, 0x89, 0x6B, 0x08, 0x48, 0x89, 0x43, 0x10); // [rbx+8]=r13; [rbx+16]=rax
+    e_patch_here(r, j_vp_st);
+    e7(b, 0x4C, 0x8B, 0x03, 0x4C, 0x8B, 0x4B, 0x10); // r8=len, r9=data
+    // mov [r9 + r8*8], r12 -> 4F 89 24 C1
+    e4(b, 0x4F, 0x89, 0x24, 0xC1);
+    e6(b, 0x49, 0xFF, 0xC0, 0x4C, 0x89, 0x03);
+    e8(b, 0x31, 0xC0, 0x41, 0x5D, 0x41, 0x5C, 0x5B, 0xC3);
+
+    // 17: RT_VEC_POP(rdi = v) -> i64
+    r.rt_offsets[RT_VEC_POP] = ep(r);
+    e8(b, 0x31, 0xC0, 0x4C, 0x8B, 0x07, 0x4D, 0x85, 0xC0);
+    let j_vpop = e_jmp2(r, 0x0F, 0x8E);
+    e6(b, 0x49, 0xFF, 0xC8, 0x4C, 0x89, 0x07);
+    e8(b, 0x4C, 0x8B, 0x4F, 0x10, 0x4B, 0x8B, 0x04, 0xC1);
+    e_patch_here(r, j_vpop);
+    e1(b, 0xC3);
+
+    // 18: RT_VEC_GET(rdi = v, rsi = idx) -> i64
+    r.rt_offsets[RT_VEC_GET] = ep(r);
+    // mov r8,[rdi+16]; mov rax,[r8+rsi*8] -> 4C 8B 47 10; 49 8B 04 F0; C3
+    e9(b, 0x4C, 0x8B, 0x47, 0x10, 0x49, 0x8B, 0x04, 0xF0, 0xC3);
+
+    // 19: RT_VEC_SET(rdi = v, rsi = idx, rdx = val) -> 0
+    r.rt_offsets[RT_VEC_SET] = ep(r);
+    // mov r9,[rdi+16]; mov [r9+rsi*8], rdx -> 4C 8B 4F 10; 49 89 14 F1; 31 C0; C3
+    e4(b, 0x4C, 0x8B, 0x4F, 0x10);
+    e7(b, 0x49, 0x89, 0x14, 0xF1, 0x31, 0xC0, 0xC3);
+
+    // 20: RT_BYTES_NEW() -> bytes
+    r.rt_offsets[RT_BYTES_NEW] = ep(r);
+    e9(b, 0x48, 0x83, 0xEC, 0x08, 0xBF, 0x18, 0x00, 0x00, 0x00);
+    e_call_rt(r, RT_ALLOC);
+    e5(b, 0x48, 0x83, 0xC4, 0x08, 0xC3);
+
+    // 21: RT_BYTES_LEN(rdi = b) -> i64
+    r.rt_offsets[RT_BYTES_LEN] = ep(r);
+    e4(b, 0x48, 0x8B, 0x07, 0xC3);
+
+    // 22: RT_BYTES_PUSH(rdi = b, rsi = val) -> 0
+    r.rt_offsets[RT_BYTES_PUSH] = ep(r);
+    e5(b, 0x53, 0x41, 0x54, 0x41, 0x55);
+    e9(b, 0x48, 0x89, 0xFB, 0x49, 0x89, 0xF4, 0x48, 0x8B, 0x03);
+    e7(b, 0x4C, 0x8B, 0x43, 0x08, 0x4C, 0x39, 0xC0);
+    let j_bp_st = e_jmp2(r, 0x0F, 0x8C);
+    e3(b, 0x4D, 0x85, 0xC0); let j_bp_dbl = e_jmp2(r, 0x0F, 0x85);
+    e6(b, 0x41, 0xBD, 0x10, 0x00, 0x00, 0x00); // r13d = 16
+    let j_bp_al = e_jmp1(r, 0xE9);
+    e_patch_here(r, j_bp_dbl);
+    e4(b, 0x4F, 0x8D, 0x2C, 0x00);
+    e_patch_here(r, j_bp_al);
+    e3(b, 0x4C, 0x89, 0xEF); // mov rdi, r13
+    e_call_rt(r, RT_ALLOC);
+    e7(b, 0x4C, 0x8B, 0x03, 0x4C, 0x8B, 0x4B, 0x10);
+    e3(b, 0x45, 0x31, 0xD2);
+    let bp_cp = ep(r);
+    e3(b, 0x4D, 0x39, 0xC2); let j_bp_cpd = e_jmp2(r, 0x0F, 0x8D);
+    // mov dl, [r9 + r10] -> 43 8A 14 11; mov [rax + r10], dl -> 42 88 14 10
+    e8(b, 0x43, 0x8A, 0x14, 0x11, 0x42, 0x88, 0x14, 0x10);
+    e3(b, 0x49, 0xFF, 0xC2);
+    e_jmp_back1(r, 0xE9, bp_cp);
+    e_patch_here(r, j_bp_cpd);
+    e8(b, 0x4C, 0x89, 0x6B, 0x08, 0x48, 0x89, 0x43, 0x10);
+    e_patch_here(r, j_bp_st);
+    e7(b, 0x4C, 0x8B, 0x03, 0x4C, 0x8B, 0x4B, 0x10);
+    // mov [r9 + r8], r12b -> 47 88 24 01
+    e4(b, 0x47, 0x88, 0x24, 0x01);
+    e6(b, 0x49, 0xFF, 0xC0, 0x4C, 0x89, 0x03);
+    e8(b, 0x31, 0xC0, 0x41, 0x5D, 0x41, 0x5C, 0x5B, 0xC3);
+
+    // 23: RT_BYTES_GET(rdi = b, rsi = idx) -> i64
+    r.rt_offsets[RT_BYTES_GET] = ep(r);
+    e4(b, 0x4C, 0x8B, 0x47, 0x10);
+    // movzx rax, byte [r8 + rsi] -> 49 0F B6 04 30
+    e6(b, 0x49, 0x0F, 0xB6, 0x04, 0x30, 0xC3);
+
+    // 24: RT_BYTES_SET(rdi = b, rsi = idx, rdx = val) -> 0
+    r.rt_offsets[RT_BYTES_SET] = ep(r);
+    e4(b, 0x4C, 0x8B, 0x4F, 0x10);
+    // mov [r9 + rsi], dl -> 41 88 14 31
+    e7(b, 0x41, 0x88, 0x14, 0x31, 0x31, 0xC0, 0xC3);
+
+    // 25: RT_BYTES_APPEND(rdi = dst, rsi = src) -> 0
+    r.rt_offsets[RT_BYTES_APPEND] = ep(r);
+    e8(b, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x55); // K=5 aligned
+    e6(b, 0x48, 0x89, 0xFB, 0x4C, 0x8B, 0x26); // rbx=dst, r12=[src](len)
+    e7(b, 0x4C, 0x8B, 0x6E, 0x10, 0x45, 0x31, 0xF6); // r13=[src+16], r14=0
+    let ba_loop = ep(r);
+    e3(b, 0x4D, 0x39, 0xE6); let j_ba_d = e_jmp2(r, 0x0F, 0x8D);
+    e3(b, 0x48, 0x89, 0xDF); // mov rdi, rbx
+    // movzx rsi, byte [r13 + r14 + 0] -> 4B 0F B6 74 35 00
+    e6(b, 0x4B, 0x0F, 0xB6, 0x74, 0x35, 0x00);
+    e_call_rt(r, RT_BYTES_PUSH);
+    e3(b, 0x49, 0xFF, 0xC6);
+    e_jmp_back1(r, 0xE9, ba_loop);
+    e_patch_here(r, j_ba_d);
+    e6(b, 0x31, 0xC0, 0x5D, 0x41, 0x5E, 0x41);
+    e5(b, 0x5D, 0x41, 0x5C, 0x5B, 0xC3);
+
+    // 26: RT_BYTES_TO_STR(rdi = b) -> str
+    r.rt_offsets[RT_BYTES_TO_STR] = ep(r);
+    e5(b, 0x53, 0x41, 0x54, 0x41, 0x55);
+    e7(b, 0x48, 0x8B, 0x1F, 0x4C, 0x8B, 0x67, 0x10); // rbx=len, r12=data
+    e4(b, 0x48, 0x8D, 0x7B, 0x09);
+    e_call_rt(r, RT_ALLOC);
+    e6(b, 0x48, 0x89, 0x18, 0x45, 0x31, 0xC0);
+    let b2s_l = ep(r);
+    e3(b, 0x49, 0x39, 0xD8); let j_b2s_d = e_jmp2(r, 0x0F, 0x8D);
+    // mov dl, [r12 + r8] -> 43 8A 14 04
+    e9(b, 0x43, 0x8A, 0x14, 0x04, 0x42, 0x88, 0x54, 0x00, 0x08);
+    e3(b, 0x49, 0xFF, 0xC0);
+    e_jmp_back1(r, 0xE9, b2s_l);
+    e_patch_here(r, j_b2s_d);
+    e5(b, 0xC6, 0x44, 0x18, 0x08, 0x00);
+    e6(b, 0x41, 0x5D, 0x41, 0x5C, 0x5B, 0xC3);
+
+    // 27: RT_FILE_EXISTS(rdi = path) -> 0/1
+    r.rt_offsets[RT_FILE_EXISTS] = ep(r);
+    e8(b, 0x48, 0x83, 0xC7, 0x08, 0x31, 0xF6, 0x31, 0xD2); // open(path+8, O_RDONLY=0, 0)
+    e_syscall(r, 2, 5);
+    let j_fe_no = e_jmp_sys_err(r);
+    e3(b, 0x48, 0x89, 0xC7); // close(fd)
+    e_syscall(r, 3, 6);
+    e6(b, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3);
+    e_patch_here(r, j_fe_no);
+    e3(b, 0x31, 0xC0, 0xC3);
+
+    // 28: RT_READ_FILE(rdi = path) -> str
+    r.rt_offsets[RT_READ_FILE] = ep(r);
+    e5(b, 0x53, 0x41, 0x54, 0x41, 0x55);
+    e8(b, 0x48, 0x83, 0xC7, 0x08, 0x31, 0xF6, 0x31, 0xD2);
+    e_syscall(r, 2, 5); // open
+    let j_rf_err = e_jmp_sys_err(r);
+    e3(b, 0x48, 0x89, 0xC3); // rbx = fd
+    // lseek(fd, 0, SEEK_END=2) -> size
+    e9(b, 0x48, 0x89, 0xDF, 0x31, 0xF6, 0xBA, 0x02, 0x00, 0x00); e1(b, 0x00);
+    e_syscall(r, 8, 478);
+    e3(b, 0x49, 0x89, 0xC4); // r12 = size
+    // lseek(fd, 0, SEEK_SET=0)
+    e7(b, 0x48, 0x89, 0xDF, 0x31, 0xF6, 0x31, 0xD2);
+    e_syscall(r, 8, 478);
+    // rt_alloc(r12 + 9) -> r13
+    e4(b, 0x49, 0x8D, 0x7C, 0x24); e1(b, 0x09); // lea rdi, [r12 + 9]
+    e_call_rt(r, RT_ALLOC);
+    e7(b, 0x49, 0x89, 0xC5, 0x4D, 0x89, 0x65, 0x00); // r13=rax; [r13]=r12
+    e3(b, 0x4D, 0x85, 0xE4);
+    let j_rf_emp = e_jmp2(r, 0x0F, 0x84);
+    // read(rbx, r13+8, r12)
+    e7(b, 0x48, 0x89, 0xDF, 0x49, 0x8D, 0x75, 0x08);
+    e3(b, 0x4C, 0x89, 0xE2);
+    e_syscall(r, 0, 3);
+    e_patch_here(r, j_rf_emp);
+    // [r13 + r12 + 8] = 0 -> 43 C6 44 25 08 00
+    e9(b, 0x43, 0xC6, 0x44, 0x25, 0x08, 0x00, 0x48, 0x89, 0xDF);
+    e_syscall(r, 3, 6); // close
+    e9(b, 0x4C, 0x89, 0xE8, 0x41, 0x5D, 0x41, 0x5C, 0x5B, 0xC3);
+    e_patch_here(r, j_rf_err);
+    e5(b, 0xBF, 0x01, 0x00, 0x00, 0x00);
+    e_syscall(r, 231, 1);
+
+    // 29 & 30: RT_WRITE_FILE / RT_WRITE_BYTES
+    r.rt_offsets[RT_WRITE_FILE] = ep(r); elf_emit_write_common(r, false);
+    r.rt_offsets[RT_WRITE_BYTES] = ep(r); elf_emit_write_common(r, true);
+
+    // 31: RT_ARGS() -> vec
+    r.rt_offsets[RT_ARGS] = ep(r);
+    e_data3(r, 0x48, 0x8B, 0x05, ELF_DATA_ARGS);
+    e1(b, 0xC3);
+
+    // 32: RT_SET_ARGS(rdi = vec) -> 0
+    r.rt_offsets[RT_SET_ARGS] = ep(r);
+    e_data3(r, 0x48, 0x89, 0x3D, ELF_DATA_ARGS); // mov [rip+g_args], rdi
+    e3(b, 0x31, 0xC0, 0xC3);
+
+    // 33: RT_EXIT(rdi = code)
+    r.rt_offsets[RT_EXIT] = ep(r);
+    e_syscall(r, 231, 1);
+    e3(b, 0x31, 0xC0, 0xC3);
+
+    // 34: RT_CLOCK_MS() -> i64
+    r.rt_offsets[RT_CLOCK_MS] = ep(r);
+    e4(b, 0x48, 0x83, 0xEC, 0x18); // timespec at [rsp] (16 bytes)
+    let clk_id = 1; // Linux CLOCK_MONOTONIC
+    if r.is_freebsd { clk_id = 4; } // FreeBSD CLOCK_MONOTONIC
+    e1(b, 0xBF); emit_i32(b, clk_id);
+    e3(b, 0x48, 0x89, 0xE6); // mov rsi, rsp
+    e_syscall(r, 228, 232);
+    // rax = tv_sec * 1000 + tv_nsec / 1000000
+    e4(b, 0x48, 0x8B, 0x04, 0x24); // mov rax, [rsp] (sec)
+    e7(b, 0x48, 0x69, 0xC0, 0xE8, 0x03, 0x00, 0x00); // imul rax, rax, 1000
+    e8(b, 0x48, 0x89, 0xC1, 0x48, 0x8B, 0x44, 0x24, 0x08); // rcx=sec*1000; rax=nsec
+    e8(b, 0x31, 0xD2, 0x41, 0xBA, 0x40, 0x42, 0x0F, 0x00); // r10d=1000000
+    e6(b, 0x49, 0xF7, 0xF2, 0x48, 0x01, 0xC8); // div r10; add rax, rcx
+    e5(b, 0x48, 0x83, 0xC4, 0x18, 0xC3);
+
+    // 35: RT_JIT_EXEC(rdi = bytes_obj, rsi = entry_off) -> i64
+    r.rt_offsets[RT_JIT_EXEC] = ep(r);
+    e8(b, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x55); // K=5 aligned
+    e7(b, 0x48, 0x8B, 0x1F, 0x4C, 0x8B, 0x67, 0x10); // rbx=len, r12=src_ptr
+    e6(b, 0x49, 0x89, 0xF5, 0x48, 0x89, 0xDE); // r13=entry_off, rsi=len
+    e3(b, 0x48, 0x85, 0xF6);
+    let j_jnz = e_jmp2(r, 0x0F, 0x85);
+    e5(b, 0xBE, 0x01, 0x00, 0x00, 0x00);
+    e_patch_here(r, j_jnz);
+    e3(b, 0x48, 0x89, 0xF5); // rbp = alloc_len
+    elf_emit_mmap_anon(r, 7); // PROT_READ|PROT_WRITE|PROT_EXEC
+    e6(b, 0x49, 0x89, 0xC6, 0x45, 0x31, 0xC0); // r14=mem, r8=0
+    let jcp = ep(r);
+    e3(b, 0x49, 0x39, 0xD8); let j_jcpd = e_jmp2(r, 0x0F, 0x8D);
+    // mov al, [r12+r8] -> 43 8A 04 04; mov [r14+r8], al -> 43 88 04 06
+    e8(b, 0x43, 0x8A, 0x04, 0x04, 0x43, 0x88, 0x04, 0x06);
+    e3(b, 0x49, 0xFF, 0xC0);
+    e_jmp_back1(r, 0xE9, jcp);
+    e_patch_here(r, j_jcpd);
+    // call (r14 + r13) -> lea rax, [r14+r13] = 4B 8D 04 2E; call rax = FF D0
+    e9(b, 0x4B, 0x8D, 0x04, 0x2E, 0xFF, 0xD0, 0x48, 0x89, 0xC3); // rbx = ret
+    // munmap(r14, rbp)
+    e6(b, 0x4C, 0x89, 0xF7, 0x48, 0x89, 0xEE);
+    e_syscall(r, 11, 73);
+    e6(b, 0x48, 0x89, 0xD8, 0x5D, 0x41, 0x5E);
+    e6(b, 0x41, 0x5D, 0x41, 0x5C, 0x5B, 0xC3);
+
+    // 36: RT_HEAP_BYTES() -> i64
+    r.rt_offsets[RT_HEAP_BYTES] = ep(r);
+    e_data3(r, 0x48, 0x8B, 0x05, ELF_DATA_HEAP_BYTES);
+    e1(b, 0xC3);
+
+    // 37: RT_UINT_TO_STR(rdi = u64) -> str
+    r.rt_offsets[RT_UINT_TO_STR] = ep(r);
+    e9(b, 0x53, 0x41, 0x54, 0x41, 0x55, 0x48, 0x83, 0xEC, 0x30);
+    e8(b, 0x48, 0x89, 0xF8, 0x4C, 0x8D, 0x6C, 0x24, 0x27);
+    e3(b, 0x48, 0x85, 0xC0);
+    let j_unz = e_jmp2(r, 0x0F, 0x85);
+    e8(b, 0x41, 0xC6, 0x45, 0x00, 0x30, 0x49, 0xFF, 0xCD);
+    let j_ufin = e_jmp1(r, 0xE9);
+    e_patch_here(r, j_unz);
+    e6(b, 0x41, 0xBA, 0x0A, 0x00, 0x00, 0x00);
+    let udl = ep(r);
+    e8(b, 0x31, 0xD2, 0x49, 0xF7, 0xF2, 0x80, 0xC2, 0x30);
+    e7(b, 0x41, 0x88, 0x55, 0x00, 0x49, 0xFF, 0xCD);
+    e3(b, 0x48, 0x85, 0xC0);
+    e_jmp_back2(r, 0x0F, 0x85, udl);
+    e_patch_here(r, j_ufin);
+    e8(b, 0x48, 0x8D, 0x5C, 0x24, 0x27, 0x4C, 0x29, 0xEB);
+    e7(b, 0x49, 0xFF, 0xC5, 0x48, 0x8D, 0x7B, 0x09);
+    e_call_rt(r, RT_ALLOC);
+    e6(b, 0x48, 0x89, 0x18, 0x45, 0x31, 0xC0);
+    let ucp = ep(r);
+    e3(b, 0x49, 0x39, 0xD8); let j_ucpd = e_jmp2(r, 0x0F, 0x8D);
+    e5(b, 0x43, 0x8A, 0x54, 0x05, 0x00);
+    e8(b, 0x42, 0x88, 0x54, 0x00, 0x08, 0x49, 0xFF, 0xC0);
+    e_jmp_back1(r, 0xE9, ucp);
+    e_patch_here(r, j_ucpd);
+    e5(b, 0xC6, 0x44, 0x18, 0x08, 0x00);
+    e4(b, 0x48, 0x83, 0xC4, 0x30);
+    e6(b, 0x41, 0x5D, 0x41, 0x5C, 0x5B, 0xC3);
+
+    // 38: RT_ASSERT(rdi = cond, rsi = msg) -> 0
+    r.rt_offsets[RT_ASSERT] = ep(r);
+    e3(b, 0x48, 0x85, 0xFF);
+    let j_af = e_jmp2(r, 0x0F, 0x84);
+    e3(b, 0x31, 0xC0, 0xC3);
+    e_patch_here(r, j_af);
+    e7(b, 0x48, 0x83, 0xEC, 0x08, 0x48, 0x89, 0xF7); // mov rdi, rsi
+    e_call_rt(r, RT_EPRINTLN);
+    e5(b, 0xBF, 0x01, 0x00, 0x00, 0x00);
+    e_syscall(r, 231, 1);
+    e7(b, 0x31, 0xC0, 0x48, 0x83, 0xC4, 0x08, 0xC3);
+}
+
+fn emit_phdr(hdr: bytes, off: int, flags: int, file_off: int, vaddr: int, size: int) {
+    patch_i32(hdr, off + 0, 1);         // PT_LOAD
+    patch_i32(hdr, off + 4, flags);     // PF_R|PF_X (5) or PF_R|PF_W (6)
+    patch_i64(hdr, off + 8, file_off);
+    patch_i64(hdr, off + 16, vaddr);
+    patch_i64(hdr, off + 24, vaddr);
+    patch_i64(hdr, off + 32, size);
+    patch_i64(hdr, off + 40, size);
+    patch_i64(hdr, off + 48, ELF_PAGE);
+}
+
+fn emit_elf64(m: IrModule, is_freebsd: bool) -> bytes {
+    let compiled = compile_ir_abi(m, true);
+    let r = new_elf_emitter(is_freebsd);
+    elf_emit_start(r);
+    elf_emit_rt_init(r);
+    elf_emit_all_runtime(r);
+    align_buf(r.buf, 16);
+
+    let user_off = ep(r);
+    bytes_append(r.buf, compiled.code);
+
+    align_buf(r.buf, 8);
+    let nl_off = ep(r);
+    bytes_push(r.buf, 10); // '\n'
+    align_buf(r.buf, 8);
+    let pool_off = ep(r);
+    let sp = build_string_pool(m.strings);
+    bytes_append(r.buf, sp.data);
+
+    let seg0_vaddr = ELF_BASE + ELF_PAGE;
+    let seg0_size = e_align_up(ep(r), ELF_PAGE);
+    let seg1_vaddr = seg0_vaddr + seg0_size;
+    let seg1_off = ELF_PAGE + seg0_size;
+
+    // Patch internal runtime fixups
+    patch_i32(r.buf, r.init_call_fixup, r.rt_init_off - (r.init_call_fixup + 4));
+    patch_i32(r.buf, r.main_call_fixup, (user_off + compiled.entry_off) - (r.main_call_fixup + 4));
+    for i in 0..len(r.rt_call_fixups) {
+        let fx = r.rt_call_fixups[i];
+        patch_i32(r.buf, fx.patch_off, r.rt_offsets[fx.target_id] - (fx.patch_off + 4));
+    }
+    for i in 0..len(r.rt_lea_fixups) {
+        let fx = r.rt_lea_fixups[i];
+        patch_i32(r.buf, fx.patch_off, r.rt_offsets[fx.target_id] - (fx.patch_off + 4));
+    }
+    for i in 0..len(r.nl_fixups) {
+        let po = r.nl_fixups[i];
+        patch_i32(r.buf, po, nl_off - (po + 4));
+    }
+    for i in 0..len(compiled.str_fixups) {
+        let fx = compiled.str_fixups[i];
+        let po = user_off + fx.patch_off;
+        patch_i32(r.buf, po, (pool_off + sp.offsets[fx.target_id]) - (po + 4));
+    }
+    for i in 0..len(r.data_fixups) {
+        let fx = r.data_fixups[i];
+        let target_v = seg1_vaddr + fx.target_id;
+        let next_v = seg0_vaddr + fx.patch_off + 4;
+        patch_i32(r.buf, fx.patch_off, target_v - next_v);
+    }
+
+    while bytes_len(r.buf) < seg0_size {
+        bytes_push(r.buf, 0);
+    }
+
+    // Build ELF64 Header + 2 Program Headers in first 0x1000 page
+    let hdr = bytes_new();
+    for i in 0..ELF_PAGE { bytes_push(hdr, 0); }
+    bytes_set(hdr, 0, 0x7F);
+    bytes_set(hdr, 1, 'E');
+    bytes_set(hdr, 2, 'L');
+    bytes_set(hdr, 3, 'F');
+    bytes_set(hdr, 4, 2); // 64-bit
+    bytes_set(hdr, 5, 1); // Little-endian
+    bytes_set(hdr, 6, 1); // ELF version
+    if is_freebsd {
+        bytes_set(hdr, 7, 9); // ELFOSABI_FREEBSD
+    } else {
+        bytes_set(hdr, 7, 0); // ELFOSABI_NONE (Linux SysV)
+    }
+    patch_u16(hdr, 16, 2);           // ET_EXEC
+    patch_u16(hdr, 18, 0x3E);        // EM_X86_64
+    patch_i32(hdr, 20, 1);           // EV_CURRENT
+    patch_i64(hdr, 24, seg0_vaddr);  // e_entry = _start
+    patch_i64(hdr, 32, 64);          // e_phoff
+    patch_u16(hdr, 52, 64);          // e_ehsize
+    patch_u16(hdr, 54, 56);          // e_phentsize
+    patch_u16(hdr, 56, 2);           // e_phnum
+
+    emit_phdr(hdr, 64, 5, 0, ELF_BASE, ELF_PAGE + seg0_size);
+    emit_phdr(hdr, 120, 6, seg1_off, seg1_vaddr, ELF_PAGE);
+
+    let data_seg = bytes_new();
+    for i in 0..ELF_PAGE { bytes_push(data_seg, 0); }
+
+    let out = bytes_new();
+    bytes_append(out, hdr);
+    bytes_append(out, r.buf);
+    bytes_append(out, data_seg);
+    return out;
+}

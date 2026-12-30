@@ -1,0 +1,370 @@
+import "ir.nv";
+
+const I32_MIN: int = -2147483648;
+const I32_MAX: int = 2147483647;
+
+fn e1(b: bytes, x0: int) {
+    bytes_push(b, x0);
+}
+fn e2(b: bytes, x0: int, x1: int) {
+    bytes_push(b, x0); bytes_push(b, x1);
+}
+fn e3(b: bytes, x0: int, x1: int, x2: int) {
+    bytes_push(b, x0); bytes_push(b, x1); bytes_push(b, x2);
+}
+fn e4(b: bytes, x0: int, x1: int, x2: int, x3: int) {
+    bytes_push(b, x0); bytes_push(b, x1); bytes_push(b, x2); bytes_push(b, x3);
+}
+fn e5(b: bytes, x0: int, x1: int, x2: int, x3: int, x4: int) {
+    bytes_push(b, x0); bytes_push(b, x1); bytes_push(b, x2); bytes_push(b, x3); bytes_push(b, x4);
+}
+fn e6(b: bytes, x0: int, x1: int, x2: int, x3: int, x4: int, x5: int) {
+    bytes_push(b, x0); bytes_push(b, x1); bytes_push(b, x2); bytes_push(b, x3); bytes_push(b, x4); bytes_push(b, x5);
+}
+fn e7(b: bytes, x0: int, x1: int, x2: int, x3: int, x4: int, x5: int, x6: int) {
+    bytes_push(b, x0); bytes_push(b, x1); bytes_push(b, x2); bytes_push(b, x3); bytes_push(b, x4); bytes_push(b, x5); bytes_push(b, x6);
+}
+fn e8(b: bytes, x0: int, x1: int, x2: int, x3: int, x4: int, x5: int, x6: int, x7: int) {
+    bytes_push(b, x0); bytes_push(b, x1); bytes_push(b, x2); bytes_push(b, x3);
+    bytes_push(b, x4); bytes_push(b, x5); bytes_push(b, x6); bytes_push(b, x7);
+}
+fn e9(b: bytes, x0: int, x1: int, x2: int, x3: int, x4: int, x5: int, x6: int, x7: int, x8: int) {
+    e8(b, x0, x1, x2, x3, x4, x5, x6, x7);
+    bytes_push(b, x8);
+}
+
+fn emit_u16(b: bytes, v: int) {
+    bytes_push(b, v & 0xFF);
+    bytes_push(b, (v >> 8) & 0xFF);
+}
+
+fn emit_i32(b: bytes, v: int) {
+    bytes_push(b, v & 0xFF);
+    bytes_push(b, (v >> 8) & 0xFF);
+    bytes_push(b, (v >> 16) & 0xFF);
+    bytes_push(b, (v >> 24) & 0xFF);
+}
+
+fn emit_i64(b: bytes, v: int) {
+    emit_i32(b, v);
+    emit_i32(b, v >> 32);
+}
+
+fn patch_i32(b: bytes, off: int, v: int) {
+    bytes_set(b, off, v & 0xFF);
+    bytes_set(b, off + 1, (v >> 8) & 0xFF);
+    bytes_set(b, off + 2, (v >> 16) & 0xFF);
+    bytes_set(b, off + 3, (v >> 24) & 0xFF);
+}
+
+fn patch_u16(b: bytes, off: int, v: int) {
+    bytes_set(b, off, v & 0xFF);
+    bytes_set(b, off + 1, (v >> 8) & 0xFF);
+}
+
+fn patch_i64(b: bytes, off: int, v: int) {
+    patch_i32(b, off, v);
+    patch_i32(b, off + 4, v >> 32);
+}
+
+fn emit_str_bytes(b: bytes, s: str) {
+    for i in 0..len(s) {
+        bytes_push(b, s[i]);
+    }
+}
+
+fn align_buf(b: bytes, a: int) {
+    while (bytes_len(b) % a) != 0 {
+        bytes_push(b, 0);
+    }
+}
+
+struct Fixup {
+    patch_off: int,
+    target_id: int,
+}
+
+struct CompiledCode {
+    code: bytes,
+    entry_off: int,
+    str_fixups: [Fixup],
+    func_offsets: [int],
+}
+
+struct StringPool {
+    data: bytes,
+    offsets: [int],
+}
+
+fn compile_ir(m: IrModule) -> CompiledCode {
+    return compile_ir_abi(m, false);
+}
+
+fn compile_ir_abi(m: IrModule, is_sysv: bool) -> CompiledCode {
+    let buf = bytes_new();
+    let func_offsets: [int] = [];
+    for i in 0..len(m.funcs) {
+        push(func_offsets, 0);
+    }
+    let call_fixups: [Fixup] = [];
+    let str_fixups: [Fixup] = [];
+
+    for fi in 0..len(m.funcs) {
+        let func = m.funcs[fi];
+        func_offsets[fi] = bytes_len(buf);
+
+        // Prologue: push rbp; mov rbp, rsp; push rbx
+        e5(buf, 0x55, 0x48, 0x89, 0xE5, 0x53);
+
+        if func.local_count > 0 {
+            e3(buf, 0x48, 0x81, 0xEC);
+            emit_i32(buf, func.local_count * 8);
+        }
+
+        // Copy arguments into local slots
+        for i in 0..func.param_count {
+            let src_disp = 16 + (func.param_count - 1 - i) * 8;
+            let dst_disp = -(16 + i * 8);
+            e3(buf, 0x48, 0x8B, 0x85);
+            emit_i32(buf, src_disp);
+            e3(buf, 0x48, 0x89, 0x85);
+            emit_i32(buf, dst_disp);
+        }
+
+        // Zero non-param locals
+        if func.local_count > func.param_count {
+            e2(buf, 0x31, 0xC0);
+            for i in func.param_count..func.local_count {
+                let dst_disp = -(16 + i * 8);
+                e3(buf, 0x48, 0x89, 0x85);
+                emit_i32(buf, dst_disp);
+            }
+        }
+
+        let ip_offsets: [int] = [];
+        for i in 0..(len(func.ops) + 1) {
+            push(ip_offsets, 0);
+        }
+        let jmp_fixups: [Fixup] = [];
+
+        for ip in 0..len(func.ops) {
+            ip_offsets[ip] = bytes_len(buf);
+            let op = func.ops[ip];
+            let code = op.code;
+
+            if code == OpCode::PushInt {
+                let v = op.arg0;
+                if v >= I32_MIN && v <= I32_MAX {
+                    e1(buf, 0x68);
+                    emit_i32(buf, v);
+                } else {
+                    e2(buf, 0x48, 0xB8);
+                    emit_i64(buf, v);
+                    e1(buf, 0x50);
+                }
+            } else if code == OpCode::PushStr {
+                e3(buf, 0x48, 0x8D, 0x05);
+                let po = bytes_len(buf);
+                emit_i32(buf, 0);
+                push(str_fixups, Fixup { patch_off: po, target_id: op.arg0 });
+                e1(buf, 0x50);
+            } else if code == OpCode::LoadLocal {
+                let disp = -(16 + op.arg0 * 8);
+                e3(buf, 0x48, 0x8B, 0x85);
+                emit_i32(buf, disp);
+                e1(buf, 0x50);
+            } else if code == OpCode::StoreLocal {
+                let disp = -(16 + op.arg0 * 8);
+                e4(buf, 0x58, 0x48, 0x89, 0x85);
+                emit_i32(buf, disp);
+            } else if code == OpCode::Pop {
+                e1(buf, 0x58);
+            } else if code == OpCode::Dup {
+                e5(buf, 0x48, 0x8B, 0x04, 0x24, 0x50);
+            } else if code == OpCode::Add {
+                e6(buf, 0x59, 0x58, 0x48, 0x01, 0xC8, 0x50);
+            } else if code == OpCode::Sub {
+                e6(buf, 0x59, 0x58, 0x48, 0x29, 0xC8, 0x50);
+            } else if code == OpCode::Mul {
+                e7(buf, 0x59, 0x58, 0x48, 0x0F, 0xAF, 0xC1, 0x50);
+            } else if code == OpCode::Div {
+                e8(buf, 0x59, 0x58, 0x48, 0x99, 0x48, 0xF7, 0xF9, 0x50);
+            } else if code == OpCode::Mod {
+                e8(buf, 0x59, 0x58, 0x48, 0x99, 0x48, 0xF7, 0xF9, 0x52);
+            } else if code == OpCode::UDiv {
+                e8(buf, 0x59, 0x58, 0x31, 0xD2, 0x48, 0xF7, 0xF1, 0x50);
+            } else if code == OpCode::UMod {
+                e8(buf, 0x59, 0x58, 0x31, 0xD2, 0x48, 0xF7, 0xF1, 0x52);
+            } else if code == OpCode::BitAnd {
+                e6(buf, 0x59, 0x58, 0x48, 0x21, 0xC8, 0x50);
+            } else if code == OpCode::BitOr {
+                e6(buf, 0x59, 0x58, 0x48, 0x09, 0xC8, 0x50);
+            } else if code == OpCode::BitXor {
+                e6(buf, 0x59, 0x58, 0x48, 0x31, 0xC8, 0x50);
+            } else if code == OpCode::Shl {
+                e6(buf, 0x59, 0x58, 0x48, 0xD3, 0xE0, 0x50);
+            } else if code == OpCode::Shr {
+                e6(buf, 0x59, 0x58, 0x48, 0xD3, 0xF8, 0x50);
+            } else if code == OpCode::UShr {
+                e6(buf, 0x59, 0x58, 0x48, 0xD3, 0xE8, 0x50);
+            } else if code == OpCode::Neg {
+                e5(buf, 0x58, 0x48, 0xF7, 0xD8, 0x50);
+            } else if code == OpCode::BitNot {
+                e5(buf, 0x58, 0x48, 0xF7, 0xD0, 0x50);
+            } else if code == OpCode::LogNot {
+                e6(buf, 0x58, 0x48, 0x85, 0xC0, 0x0F, 0x94);
+                e6(buf, 0xC0, 0x48, 0x0F, 0xB6, 0xC0, 0x50);
+            } else if code == OpCode::Narrow {
+                if op.arg0 == 0 { e6(buf, 0x58, 0x48, 0x0F, 0xBE, 0xC0, 0x50); }
+                else if op.arg0 == 1 { e6(buf, 0x58, 0x48, 0x0F, 0xB6, 0xC0, 0x50); }
+                else if op.arg0 == 2 { e6(buf, 0x58, 0x48, 0x0F, 0xBF, 0xC0, 0x50); }
+                else if op.arg0 == 3 { e6(buf, 0x58, 0x48, 0x0F, 0xB7, 0xC0, 0x50); }
+                else if op.arg0 == 4 { e5(buf, 0x58, 0x48, 0x63, 0xC0, 0x50); }
+                else if op.arg0 == 5 { e4(buf, 0x58, 0x89, 0xC0, 0x50); }
+            } else if code == OpCode::CmpEq || code == OpCode::CmpNe || code == OpCode::CmpLt || code == OpCode::CmpLe || code == OpCode::CmpGt || code == OpCode::CmpGe || code == OpCode::UCmpLt || code == OpCode::UCmpLe || code == OpCode::UCmpGt || code == OpCode::UCmpGe {
+                let setcc = 0x94;
+                if code == OpCode::CmpNe { setcc = 0x95; }
+                else if code == OpCode::CmpLt { setcc = 0x9C; }
+                else if code == OpCode::CmpLe { setcc = 0x9E; }
+                else if code == OpCode::CmpGt { setcc = 0x9F; }
+                else if code == OpCode::CmpGe { setcc = 0x9D; }
+                else if code == OpCode::UCmpLt { setcc = 0x92; }
+                else if code == OpCode::UCmpLe { setcc = 0x96; }
+                else if code == OpCode::UCmpGt { setcc = 0x97; }
+                else if code == OpCode::UCmpGe { setcc = 0x93; }
+                e7(buf, 0x59, 0x58, 0x48, 0x39, 0xC8, 0x0F, setcc);
+                e6(buf, 0xC0, 0x48, 0x0F, 0xB6, 0xC0, 0x50);
+            } else if code == OpCode::Jump {
+                e1(buf, 0xE9);
+                let po = bytes_len(buf);
+                emit_i32(buf, 0);
+                push(jmp_fixups, Fixup { patch_off: po, target_id: op.arg0 });
+            } else if code == OpCode::JumpIfFalse {
+                e6(buf, 0x58, 0x48, 0x85, 0xC0, 0x0F, 0x84);
+                let po = bytes_len(buf);
+                emit_i32(buf, 0);
+                push(jmp_fixups, Fixup { patch_off: po, target_id: op.arg0 });
+            } else if code == OpCode::JumpIfTrue {
+                e6(buf, 0x58, 0x48, 0x85, 0xC0, 0x0F, 0x85);
+                let po = bytes_len(buf);
+                emit_i32(buf, 0);
+                push(jmp_fixups, Fixup { patch_off: po, target_id: op.arg0 });
+            } else if code == OpCode::Call {
+                e1(buf, 0xE8);
+                let po = bytes_len(buf);
+                emit_i32(buf, 0);
+                push(call_fixups, Fixup { patch_off: po, target_id: op.arg0 });
+                if op.arg1 > 0 {
+                    e3(buf, 0x48, 0x81, 0xC4);
+                    emit_i32(buf, op.arg1 * 8);
+                }
+                e1(buf, 0x50);
+            } else if code == OpCode::CallRt {
+                let rt_id = op.arg0;
+                let argc = op.arg1;
+                if is_sysv {
+                    // System V AMD64 ABI: rdi, rsi, rdx, rcx (no shadow space)
+                    if argc >= 4 { e1(buf, 0x59); } // pop rcx
+                    if argc >= 3 { e1(buf, 0x5A); } // pop rdx
+                    if argc >= 2 { e1(buf, 0x5E); } // pop rsi
+                    if argc >= 1 { e1(buf, 0x5F); } // pop rdi
+                    e7(buf, 0x48, 0x89, 0xE3, 0x48, 0x83, 0xE4, 0xF0);
+                    e3(buf, 0x41, 0xFF, 0x97);
+                    emit_i32(buf, rt_id * 8);
+                    e4(buf, 0x48, 0x89, 0xDC, 0x50);
+                } else {
+                    // Windows x64 ABI: rcx, rdx, r8, r9 + 32-byte shadow space
+                    if argc >= 4 { e2(buf, 0x41, 0x59); }
+                    if argc >= 3 { e2(buf, 0x41, 0x58); }
+                    if argc >= 2 { e1(buf, 0x5A); }
+                    if argc >= 1 { e1(buf, 0x59); }
+                    e7(buf, 0x48, 0x89, 0xE3, 0x48, 0x83, 0xE4, 0xF0);
+                    e7(buf, 0x48, 0x83, 0xEC, 0x20, 0x41, 0xFF, 0x97);
+                    emit_i32(buf, rt_id * 8);
+                    e4(buf, 0x48, 0x89, 0xDC, 0x50);
+                }
+            } else if code == OpCode::Ret {
+                e8(buf, 0x58, 0x48, 0x8D, 0x65, 0xF8, 0x5B, 0x5D, 0xC3);
+            } else if code == OpCode::LoadField {
+                e1(buf, 0x58);
+                if op.arg1 == 1 { e4(buf, 0x48, 0x0F, 0xBE, 0x80); }
+                else if op.arg1 == 2 { e4(buf, 0x48, 0x0F, 0xB6, 0x80); }
+                else if op.arg1 == 3 { e4(buf, 0x48, 0x0F, 0xBF, 0x80); }
+                else if op.arg1 == 4 { e4(buf, 0x48, 0x0F, 0xB7, 0x80); }
+                else if op.arg1 == 5 { e3(buf, 0x48, 0x63, 0x80); }
+                else if op.arg1 == 6 { e2(buf, 0x8B, 0x80); }
+                else { e3(buf, 0x48, 0x8B, 0x80); }
+                emit_i32(buf, op.arg0);
+                e1(buf, 0x50);
+            } else if code == OpCode::StoreField {
+                e2(buf, 0x59, 0x58);
+                if op.arg1 == 1 { e2(buf, 0x88, 0x88); }
+                else if op.arg1 == 2 { e3(buf, 0x66, 0x89, 0x88); }
+                else if op.arg1 == 4 { e2(buf, 0x89, 0x88); }
+                else { e3(buf, 0x48, 0x89, 0x88); }
+                emit_i32(buf, op.arg0);
+            }
+        }
+        ip_offsets[len(func.ops)] = bytes_len(buf);
+
+        for i in 0..len(jmp_fixups) {
+            let fx = jmp_fixups[i];
+            let rel = ip_offsets[fx.target_id] - (fx.patch_off + 4);
+            patch_i32(buf, fx.patch_off, rel);
+        }
+    }
+
+    for i in 0..len(call_fixups) {
+        let fx = call_fixups[i];
+        let rel = func_offsets[fx.target_id] - (fx.patch_off + 4);
+        patch_i32(buf, fx.patch_off, rel);
+    }
+
+    let entry = 0;
+    if m.main_func_id >= 0 {
+        entry = func_offsets[m.main_func_id];
+    }
+    return CompiledCode {
+        code: buf,
+        entry_off: entry,
+        str_fixups: str_fixups,
+        func_offsets: func_offsets,
+    };
+}
+
+fn build_string_pool(strings: [str]) -> StringPool {
+    let pool = bytes_new();
+    let offsets: [int] = [];
+    for i in 0..len(strings) {
+        align_buf(pool, 8);
+        push(offsets, bytes_len(pool));
+        let s = strings[i];
+        emit_i64(pool, len(s));
+        emit_str_bytes(pool, s);
+        bytes_push(pool, 0);
+    }
+    align_buf(pool, 8);
+    return StringPool { data: pool, offsets: offsets };
+}
+
+fn jit_run(m: IrModule) -> int {
+    return jit_run_func(m, m.main_func_id);
+}
+
+fn jit_run_func(m: IrModule, func_id: int) -> int {
+    let compiled = compile_ir(m);
+    let img = compiled.code;
+    align_buf(img, 8);
+    let pool_base = bytes_len(img);
+    let sp = build_string_pool(m.strings);
+    bytes_append(img, sp.data);
+
+    for i in 0..len(compiled.str_fixups) {
+        let fx = compiled.str_fixups[i];
+        let target = pool_base + sp.offsets[fx.target_id];
+        let rel = target - (fx.patch_off + 4);
+        patch_i32(img, fx.patch_off, rel);
+    }
+
+    return jit_exec(img, compiled.func_offsets[func_id]);
+}

@@ -1,0 +1,255 @@
+enum TypeKind {
+    Int,
+    Bool,
+    Str,
+    Bytes,
+    Void,
+    I8,
+    U8,
+    I16,
+    U16,
+    I32,
+    U32,
+    U64,
+    Named,
+    Array,
+}
+
+struct TypeNode {
+    kind: TypeKind,
+    name: str,
+    elem: int,
+}
+
+enum UnaryOp {
+    Neg,
+    Not,
+    BitNot,
+}
+
+enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+enum ExprKind {
+    IntLit,
+    BoolLit,
+    StrLit,
+    Ident,
+    Unary,
+    Binary,
+    Call,
+    Index,
+    Field,
+    StructLit,
+    ArrayLit,
+    EnumVariant,
+    Cast,
+    SizeOf,
+    AlignOf,
+    OffsetOf,
+}
+
+struct ExprNode {
+    kind: ExprKind,
+    line: int,
+    col: int,
+    file: str,
+    int_val: int,
+    str_val: str,
+    str_val2: str,
+    unary_op: UnaryOp,
+    bin_op: BinOp,
+    left: int,
+    right: int,
+    args: [int],
+    field_names: [str],
+    target_type: int,
+    resolved_type: int,
+}
+
+enum StmtKind {
+    Block,
+    Let,
+    Assign,
+    AssignField,
+    AssignIndex,
+    If,
+    While,
+    For,
+    Break,
+    Continue,
+    Return,
+    ExprStmt,
+    Match,
+}
+
+struct MatchArm {
+    is_wildcard: bool,
+    pat_expr: int,
+    body: int,
+}
+
+struct StmtNode {
+    kind: StmtKind,
+    line: int,
+    col: int,
+    file: str,
+    name: str,
+    type_ann: int,
+    expr: int,
+    target_expr: int,
+    index_expr: int,
+    compound_op: int,
+    body: int,
+    else_body: int,
+    stmts: [int],
+    arms: [MatchArm],
+}
+
+struct FieldDecl {
+    name: str,
+    type_node: int,
+}
+
+struct StructDecl {
+    name: str,
+    is_packed: bool,
+    fields: [FieldDecl],
+    file: str,
+    line: int,
+}
+
+struct EnumDecl {
+    name: str,
+    variants: [str],
+    file: str,
+    line: int,
+}
+
+struct ConstDecl {
+    name: str,
+    type_node: int,
+    expr: int,
+    file: str,
+    line: int,
+}
+
+struct ParamDecl {
+    name: str,
+    type_node: int,
+}
+
+struct FnDecl {
+    name: str,
+    params: [ParamDecl],
+    ret_type: int,
+    body: int,
+    file: str,
+    line: int,
+}
+
+struct TestDecl {
+    name: str,
+    body: int,
+    file: str,
+    line: int,
+}
+
+struct Program {
+    types: [TypeNode],
+    exprs: [ExprNode],
+    stmts: [StmtNode],
+    consts: [ConstDecl],
+    enums: [EnumDecl],
+    structs: [StructDecl],
+    funcs: [FnDecl],
+    tests: [TestDecl],
+}
+
+fn new_program() -> Program {
+    return Program {
+        types: [],
+        exprs: [],
+        stmts: [],
+        consts: [],
+        enums: [],
+        structs: [],
+        funcs: [],
+        tests: [],
+    };
+}
+
+fn add_type(prog: Program, t: TypeNode) -> int {
+    let id = len(prog.types);
+    push(prog.types, t);
+    return id;
+}
+
+fn add_expr(prog: Program, e: ExprNode) -> int {
+    let id = len(prog.exprs);
+    push(prog.exprs, e);
+    return id;
+}
+
+fn add_stmt(prog: Program, s: StmtNode) -> int {
+    let id = len(prog.stmts);
+    push(prog.stmts, s);
+    return id;
+}
+
+fn make_expr(kind: ExprKind, file: str, line: int, col: int) -> ExprNode {
+    return ExprNode {
+        kind: kind,
+        line: line,
+        col: col,
+        file: file,
+        int_val: 0,
+        str_val: "",
+        str_val2: "",
+        unary_op: UnaryOp::Neg,
+        bin_op: BinOp::Add,
+        left: -1,
+        right: -1,
+        args: [],
+        field_names: [],
+        target_type: -1,
+        resolved_type: -1,
+    };
+}
+
+fn make_stmt(kind: StmtKind, file: str, line: int, col: int) -> StmtNode {
+    return StmtNode {
+        kind: kind,
+        line: line,
+        col: col,
+        file: file,
+        name: "",
+        type_ann: -1,
+        expr: -1,
+        target_expr: -1,
+        index_expr: -1,
+        compound_op: 0,
+        body: -1,
+        else_body: -1,
+        stmts: [],
+        arms: [],
+    };
+}

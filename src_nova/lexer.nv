@@ -1,0 +1,377 @@
+import "token.nv";
+
+fn is_ident_start(c: int) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+fn is_ident_cont(c: int) -> bool {
+    return is_ident_start(c) || (c >= '0' && c <= '9');
+}
+
+fn hex_digit(c: int) -> int {
+    if c >= '0' && c <= '9' {
+        return c - '0';
+    }
+    if c >= 'a' && c <= 'f' {
+        return c - 'a' + 10;
+    }
+    if c >= 'A' && c <= 'F' {
+        return c - 'A' + 10;
+    }
+    return -1;
+}
+
+fn keyword_kind(text: str) -> TokenKind {
+    match text {
+        "fn" => { return TokenKind::KwFn; }
+        "let" => { return TokenKind::KwLet; }
+        "const" => { return TokenKind::KwConst; }
+        "struct" => { return TokenKind::KwStruct; }
+        "enum" => { return TokenKind::KwEnum; }
+        "import" => { return TokenKind::KwImport; }
+        "if" => { return TokenKind::KwIf; }
+        "else" => { return TokenKind::KwElse; }
+        "while" => { return TokenKind::KwWhile; }
+        "for" => { return TokenKind::KwFor; }
+        "in" => { return TokenKind::KwIn; }
+        "break" => { return TokenKind::KwBreak; }
+        "continue" => { return TokenKind::KwContinue; }
+        "return" => { return TokenKind::KwReturn; }
+        "match" => { return TokenKind::KwMatch; }
+        "true" => { return TokenKind::KwTrue; }
+        "false" => { return TokenKind::KwFalse; }
+        "as" => { return TokenKind::KwAs; }
+        _ => { return TokenKind::Ident; }
+    }
+}
+
+fn loc_str(filename: str, line: int, col: int) -> str {
+    return filename + ":" + int_to_str(line) + ":" + int_to_str(col);
+}
+
+fn lex(src: str, filename: str) -> [Token] {
+    let n = len(src);
+    let pos = 0;
+    let line = 1;
+    let col = 1;
+    let tokens: [Token] = [];
+
+    while pos < n {
+        let c = src[pos];
+
+        // Whitespace
+        if c == ' ' || c == '\t' || c == '\r' {
+            pos += 1;
+            col += 1;
+            continue;
+        }
+        if c == '\n' {
+            pos += 1;
+            line += 1;
+            col = 1;
+            continue;
+        }
+
+        // Line comment
+        if c == '/' && pos + 1 < n && src[pos + 1] == '/' {
+            pos += 2;
+            col += 2;
+            while pos < n && src[pos] != '\n' {
+                pos += 1;
+                col += 1;
+            }
+            continue;
+        }
+
+        // Block comment
+        if c == '/' && pos + 1 < n && src[pos + 1] == '*' {
+            pos += 2;
+            col += 2;
+            let closed = false;
+            while pos + 1 < n {
+                if src[pos] == '*' && src[pos + 1] == '/' {
+                    pos += 2;
+                    col += 2;
+                    closed = true;
+                    break;
+                }
+                if src[pos] == '\n' {
+                    line += 1;
+                    col = 1;
+                } else {
+                    col += 1;
+                }
+                pos += 1;
+            }
+            if !closed {
+                fail(loc_str(filename, line, col) + ": unterminated block comment");
+            }
+            continue;
+        }
+
+        let start_line = line;
+        let start_col = col;
+
+        // Identifiers & keywords
+        if is_ident_start(c) {
+            let start = pos;
+            while pos < n && is_ident_cont(src[pos]) {
+                pos += 1;
+                col += 1;
+            }
+            let text = str_slice(src, start, pos);
+            let kind = keyword_kind(text);
+            push(tokens, Token {
+                kind: kind,
+                text: text,
+                int_val: 0,
+                line: start_line,
+                col: start_col,
+            });
+            continue;
+        }
+
+        // Integer literal
+        if c >= '0' && c <= '9' {
+            let val = 0;
+            if c == '0' && pos + 1 < n && (src[pos + 1] == 'x' || src[pos + 1] == 'X') {
+                pos += 2;
+                col += 2;
+                let digits = 0;
+                while pos < n {
+                    let ch = src[pos];
+                    if ch == '_' {
+                        pos += 1;
+                        col += 1;
+                        continue;
+                    }
+                    let d = hex_digit(ch);
+                    if d < 0 {
+                        break;
+                    }
+                    val = val * 16 + d;
+                    digits += 1;
+                    pos += 1;
+                    col += 1;
+                }
+                if digits == 0 {
+                    fail(loc_str(filename, start_line, start_col) + ": invalid hex literal");
+                }
+            } else if c == '0' && pos + 1 < n && (src[pos + 1] == 'b' || src[pos + 1] == 'B') {
+                pos += 2;
+                col += 2;
+                let digits = 0;
+                while pos < n {
+                    let ch = src[pos];
+                    if ch == '_' {
+                        pos += 1;
+                        col += 1;
+                        continue;
+                    }
+                    if ch != '0' && ch != '1' {
+                        break;
+                    }
+                    val = val * 2 + (ch - '0');
+                    digits += 1;
+                    pos += 1;
+                    col += 1;
+                }
+                if digits == 0 {
+                    fail(loc_str(filename, start_line, start_col) + ": invalid binary literal");
+                }
+            } else {
+                while pos < n {
+                    let ch = src[pos];
+                    if ch == '_' {
+                        pos += 1;
+                        col += 1;
+                        continue;
+                    }
+                    if ch < '0' || ch > '9' {
+                        break;
+                    }
+                    val = val * 10 + (ch - '0');
+                    pos += 1;
+                    col += 1;
+                }
+            }
+            push(tokens, Token {
+                kind: TokenKind::IntLit,
+                text: "",
+                int_val: val,
+                line: start_line,
+                col: start_col,
+            });
+            continue;
+        }
+
+        // Char literal -> IntLit
+        if c == '\'' {
+            pos += 1;
+            col += 1;
+            if pos >= n {
+                fail(loc_str(filename, start_line, start_col) + ": unterminated char literal");
+            }
+            let ch_val = 0;
+            if src[pos] == '\\' {
+                pos += 1;
+                col += 1;
+                if pos >= n {
+                    fail(loc_str(filename, start_line, start_col) + ": unterminated escape in char literal");
+                }
+                let esc = src[pos];
+                pos += 1;
+                col += 1;
+                if esc == 'n' { ch_val = 10; }
+                else if esc == 'r' { ch_val = 13; }
+                else if esc == 't' { ch_val = 9; }
+                else if esc == '0' { ch_val = 0; }
+                else if esc == '\\' { ch_val = 92; }
+                else if esc == '\'' { ch_val = 39; }
+                else if esc == '"' { ch_val = 34; }
+                else {
+                    fail(loc_str(filename, start_line, start_col) + ": unknown char escape");
+                }
+            } else {
+                ch_val = src[pos];
+                pos += 1;
+                col += 1;
+            }
+            if pos >= n || src[pos] != '\'' {
+                fail(loc_str(filename, start_line, start_col) + ": expected closing single quote");
+            }
+            pos += 1;
+            col += 1;
+            push(tokens, Token {
+                kind: TokenKind::IntLit,
+                text: "",
+                int_val: ch_val,
+                line: start_line,
+                col: start_col,
+            });
+            continue;
+        }
+
+        // String literal
+        if c == '"' {
+            pos += 1;
+            col += 1;
+            let buf = bytes_new();
+            let closed = false;
+            while pos < n {
+                let ch = src[pos];
+                if ch == '"' {
+                    pos += 1;
+                    col += 1;
+                    closed = true;
+                    break;
+                }
+                if ch == '\n' {
+                    fail(loc_str(filename, start_line, start_col) + ": unterminated string literal");
+                }
+                if ch == '\\' {
+                    pos += 1;
+                    col += 1;
+                    if pos >= n {
+                        fail(loc_str(filename, start_line, start_col) + ": unterminated string escape");
+                    }
+                    let esc = src[pos];
+                    pos += 1;
+                    col += 1;
+                    if esc == 'n' { bytes_push(buf, 10); }
+                    else if esc == 'r' { bytes_push(buf, 13); }
+                    else if esc == 't' { bytes_push(buf, 9); }
+                    else if esc == '0' { bytes_push(buf, 0); }
+                    else if esc == '\\' { bytes_push(buf, 92); }
+                    else if esc == '"' { bytes_push(buf, 34); }
+                    else if esc == '\'' { bytes_push(buf, 39); }
+                    else {
+                        fail(loc_str(filename, start_line, start_col) + ": unknown string escape");
+                    }
+                } else {
+                    bytes_push(buf, ch);
+                    pos += 1;
+                    col += 1;
+                }
+            }
+            if !closed {
+                fail(loc_str(filename, start_line, start_col) + ": unterminated string literal");
+            }
+            push(tokens, Token {
+                kind: TokenKind::StrLit,
+                text: bytes_to_str(buf),
+                int_val: 0,
+                line: start_line,
+                col: start_col,
+            });
+            continue;
+        }
+
+        // Operators & punctuation
+        let next = 0;
+        if pos + 1 < n {
+            next = src[pos + 1];
+        }
+        let kind = TokenKind::Eof;
+        let adv = 1;
+        if c == ':' && next == ':' { kind = TokenKind::ColonColon; adv = 2; }
+        else if c == '.' && next == '.' { kind = TokenKind::DotDot; adv = 2; }
+        else if c == '-' && next == '>' { kind = TokenKind::Arrow; adv = 2; }
+        else if c == '=' && next == '>' { kind = TokenKind::FatArrow; adv = 2; }
+        else if c == '+' && next == '=' { kind = TokenKind::PlusEq; adv = 2; }
+        else if c == '-' && next == '=' { kind = TokenKind::MinusEq; adv = 2; }
+        else if c == '=' && next == '=' { kind = TokenKind::EqEq; adv = 2; }
+        else if c == '!' && next == '=' { kind = TokenKind::BangEq; adv = 2; }
+        else if c == '<' && next == '=' { kind = TokenKind::LtEq; adv = 2; }
+        else if c == '>' && next == '=' { kind = TokenKind::GtEq; adv = 2; }
+        else if c == '&' && next == '&' { kind = TokenKind::AmpAmp; adv = 2; }
+        else if c == '|' && next == '|' { kind = TokenKind::PipePipe; adv = 2; }
+        else if c == '<' && next == '<' { kind = TokenKind::Shl; adv = 2; }
+        else if c == '>' && next == '>' { kind = TokenKind::Shr; adv = 2; }
+        else if c == '(' { kind = TokenKind::LParen; }
+        else if c == ')' { kind = TokenKind::RParen; }
+        else if c == '{' { kind = TokenKind::LBrace; }
+        else if c == '}' { kind = TokenKind::RBrace; }
+        else if c == '[' { kind = TokenKind::LBracket; }
+        else if c == ']' { kind = TokenKind::RBracket; }
+        else if c == ',' { kind = TokenKind::Comma; }
+        else if c == ':' { kind = TokenKind::Colon; }
+        else if c == ';' { kind = TokenKind::Semi; }
+        else if c == '.' { kind = TokenKind::Dot; }
+        else if c == '+' { kind = TokenKind::Plus; }
+        else if c == '-' { kind = TokenKind::Minus; }
+        else if c == '*' { kind = TokenKind::Star; }
+        else if c == '/' { kind = TokenKind::Slash; }
+        else if c == '%' { kind = TokenKind::Percent; }
+        else if c == '=' { kind = TokenKind::Eq; }
+        else if c == '!' { kind = TokenKind::Bang; }
+        else if c == '<' { kind = TokenKind::Lt; }
+        else if c == '>' { kind = TokenKind::Gt; }
+        else if c == '&' { kind = TokenKind::Amp; }
+        else if c == '|' { kind = TokenKind::Pipe; }
+        else if c == '^' { kind = TokenKind::Caret; }
+        else if c == '~' { kind = TokenKind::Tilde; }
+        else {
+            fail(loc_str(filename, start_line, start_col) + ": unexpected character (" + int_to_str(c) + ")");
+        }
+
+        pos += adv;
+        col += adv;
+        push(tokens, Token {
+            kind: kind,
+            text: "",
+            int_val: 0,
+            line: start_line,
+            col: start_col,
+        });
+    }
+
+    push(tokens, Token {
+        kind: TokenKind::Eof,
+        text: "",
+        int_val: 0,
+        line: line,
+        col: col,
+    });
+    return tokens;
+}

@@ -1,0 +1,835 @@
+import "token.nv";
+import "lexer.nv";
+import "ast.nv";
+
+fn normalize_path(path: str) -> str {
+    let n = len(path);
+    let is_abs = n > 0 && (path[0] == '/' || path[0] == '\\');
+    let parts: [str] = [];
+    let start = 0;
+    let i = 0;
+    while i <= n {
+        let is_sep = false;
+        if i == n {
+            is_sep = true;
+        } else if path[i] == '/' || path[i] == '\\' {
+            is_sep = true;
+        }
+        if is_sep {
+            let seg = str_slice(path, start, i);
+            if len(seg) > 0 && seg != "." {
+                if seg == ".." && len(parts) > 0 && parts[len(parts) - 1] != ".." {
+                    pop(parts);
+                } else {
+                    push(parts, seg);
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let out = "";
+    if is_abs {
+        out = "/";
+    }
+    for j in 0..len(parts) {
+        if j > 0 {
+            out += "/";
+        }
+        out += parts[j];
+    }
+    return out;
+}
+
+fn dir_of(path: str) -> str {
+    let last_slash = -1;
+    for i in 0..len(path) {
+        if path[i] == '/' || path[i] == '\\' {
+            last_slash = i;
+        }
+    }
+    if last_slash < 0 {
+        return "";
+    }
+    return str_slice(path, 0, last_slash);
+}
+
+fn join_path(dir: str, rel: str) -> str {
+    if len(dir) == 0 {
+        return normalize_path(rel);
+    }
+    return normalize_path(dir + "/" + rel);
+}
+
+struct Parser {
+    tokens: [Token],
+    pos: int,
+    file: str,
+    prog: Program,
+    imports: [str],
+}
+
+fn p_cur(p: Parser) -> Token {
+    return p.tokens[p.pos];
+}
+
+fn p_peek(p: Parser, offset: int) -> Token {
+    let idx = p.pos + offset;
+    if idx < len(p.tokens) {
+        return p.tokens[idx];
+    }
+    return p.tokens[len(p.tokens) - 1];
+}
+
+fn p_advance(p: Parser) -> Token {
+    let tok = p.tokens[p.pos];
+    if p.pos + 1 < len(p.tokens) {
+        p.pos += 1;
+    }
+    return tok;
+}
+
+fn p_check(p: Parser, kind: TokenKind) -> bool {
+    return p_cur(p).kind == kind;
+}
+
+fn p_eat(p: Parser, kind: TokenKind) -> bool {
+    if p_check(p, kind) {
+        p_advance(p);
+        return true;
+    }
+    return false;
+}
+
+fn p_expect(p: Parser, kind: TokenKind, msg: str) -> Token {
+    if p_check(p, kind) {
+        return p_advance(p);
+    }
+    let t = p_cur(p);
+    fail_diag("parse", "E_PARSE", p.file, t.line, t.col, loc_str(p.file, t.line, t.col) + ": expected " + msg + ", got token #" + int_to_str(t.kind as int) + " ('" + t.text + "')");
+    return t;
+}
+
+fn parse_test(p: Parser) -> TestDecl {
+    let kw = p_advance(p);
+    let name = p_expect(p, TokenKind::StrLit, "test name string");
+    let body = parse_block(p);
+    return TestDecl {
+        name: name.text,
+        body: body,
+        file: p.file,
+        line: kw.line,
+    };
+}
+
+fn load_program(entry_path: str) -> Program {
+    let prog = new_program();
+    let loaded: [str] = [];
+    let norm = normalize_path(entry_path);
+    load_file_recursive(norm, prog, loaded);
+    return prog;
+}
+
+fn load_file_recursive(path: str, prog: Program, loaded: [str]) {
+    for i in 0..len(loaded) {
+        if loaded[i] == path {
+            return;
+        }
+    }
+    push(loaded, path);
+
+    if !file_exists(path) {
+        fail("error: file not found: '" + path + "'");
+    }
+    let src = read_file(path);
+    let tokens = lex(src, path);
+    let p = Parser {
+        tokens: tokens,
+        pos: 0,
+        file: path,
+        prog: prog,
+        imports: [],
+    };
+    parse_file(p);
+    let base_dir = dir_of(path);
+    for i in 0..len(p.imports) {
+        let imp_path = join_path(base_dir, p.imports[i]);
+        load_file_recursive(imp_path, prog, loaded);
+    }
+}
+
+fn parse_file(p: Parser) {
+    while !p_check(p, TokenKind::Eof) {
+        let k = p_cur(p).kind;
+        if k == TokenKind::KwImport {
+            p_advance(p);
+            let s = p_expect(p, TokenKind::StrLit, "import path string");
+            p_expect(p, TokenKind::Semi, "';'");
+            push(p.imports, s.text);
+        } else if k == TokenKind::KwConst {
+            push(p.prog.consts, parse_const(p));
+        } else if k == TokenKind::KwEnum {
+            push(p.prog.enums, parse_enum(p));
+        } else if k == TokenKind::KwStruct {
+            push(p.prog.structs, parse_struct(p, false));
+        } else if k == TokenKind::Ident && p_cur(p).text == "packed" && p_peek(p, 1).kind == TokenKind::KwStruct {
+            p_advance(p);
+            push(p.prog.structs, parse_struct(p, true));
+        } else if k == TokenKind::KwFn {
+            push(p.prog.funcs, parse_fn(p));
+        } else if k == TokenKind::Ident && p_cur(p).text == "test" && p_peek(p, 1).kind == TokenKind::StrLit {
+            push(p.prog.tests, parse_test(p));
+        } else {
+            let t = p_cur(p);
+            fail_diag("parse", "E_PARSE", p.file, t.line, t.col, loc_str(p.file, t.line, t.col) + ": unexpected token at top level");
+        }
+    }
+}
+
+fn parse_const(p: Parser) -> ConstDecl {
+    let kw = p_expect(p, TokenKind::KwConst, "'const'");
+    let name = p_expect(p, TokenKind::Ident, "constant name");
+    p_expect(p, TokenKind::Colon, "':'");
+    let ty = parse_type(p);
+    p_expect(p, TokenKind::Eq, "'='");
+    let expr = parse_expr(p, true);
+    p_expect(p, TokenKind::Semi, "';'");
+    return ConstDecl {
+        name: name.text,
+        type_node: ty,
+        expr: expr,
+        file: p.file,
+        line: kw.line,
+    };
+}
+
+fn parse_enum(p: Parser) -> EnumDecl {
+    let kw = p_expect(p, TokenKind::KwEnum, "'enum'");
+    let name = p_expect(p, TokenKind::Ident, "enum name");
+    p_expect(p, TokenKind::LBrace, "'{'");
+    let variants: [str] = [];
+    while !p_check(p, TokenKind::RBrace) && !p_check(p, TokenKind::Eof) {
+        let v = p_expect(p, TokenKind::Ident, "enum variant name");
+        push(variants, v.text);
+        if !p_eat(p, TokenKind::Comma) {
+            break;
+        }
+    }
+    p_expect(p, TokenKind::RBrace, "'}'");
+    return EnumDecl {
+        name: name.text,
+        variants: variants,
+        file: p.file,
+        line: kw.line,
+    };
+}
+
+fn parse_struct(p: Parser, is_packed: bool) -> StructDecl {
+    let kw = p_expect(p, TokenKind::KwStruct, "'struct'");
+    let name = p_expect(p, TokenKind::Ident, "struct name");
+    p_expect(p, TokenKind::LBrace, "'{'");
+    let fields: [FieldDecl] = [];
+    while !p_check(p, TokenKind::RBrace) && !p_check(p, TokenKind::Eof) {
+        let fname = p_expect(p, TokenKind::Ident, "field name");
+        p_expect(p, TokenKind::Colon, "':'");
+        let fty = parse_type(p);
+        push(fields, FieldDecl { name: fname.text, type_node: fty });
+        if !p_eat(p, TokenKind::Comma) {
+            break;
+        }
+    }
+    p_expect(p, TokenKind::RBrace, "'}'");
+    return StructDecl {
+        name: name.text,
+        is_packed: is_packed,
+        fields: fields,
+        file: p.file,
+        line: kw.line,
+    };
+}
+
+fn parse_fn(p: Parser) -> FnDecl {
+    let kw = p_expect(p, TokenKind::KwFn, "'fn'");
+    let name = p_expect(p, TokenKind::Ident, "function name");
+    p_expect(p, TokenKind::LParen, "'('");
+    let params: [ParamDecl] = [];
+    while !p_check(p, TokenKind::RParen) && !p_check(p, TokenKind::Eof) {
+        let pname = p_expect(p, TokenKind::Ident, "parameter name");
+        p_expect(p, TokenKind::Colon, "':'");
+        let pty = parse_type(p);
+        push(params, ParamDecl { name: pname.text, type_node: pty });
+        if !p_eat(p, TokenKind::Comma) {
+            break;
+        }
+    }
+    p_expect(p, TokenKind::RParen, "')'");
+    let ret_type = -1;
+    if p_eat(p, TokenKind::Arrow) {
+        ret_type = parse_type(p);
+    }
+    let body = parse_block(p);
+    return FnDecl {
+        name: name.text,
+        params: params,
+        ret_type: ret_type,
+        body: body,
+        file: p.file,
+        line: kw.line,
+    };
+}
+
+fn parse_type(p: Parser) -> int {
+    if p_eat(p, TokenKind::LBracket) {
+        let elem = parse_type(p);
+        p_expect(p, TokenKind::RBracket, "']'");
+        return add_type(p.prog, TypeNode {
+            kind: TypeKind::Array,
+            name: "",
+            elem: elem,
+        });
+    }
+    let tok = p_expect(p, TokenKind::Ident, "type name");
+    let kind = TypeKind::Named;
+    let tname = tok.text;
+    if tname == "int" || tname == "i64" { kind = TypeKind::Int; tname = ""; }
+    else if tname == "bool" { kind = TypeKind::Bool; tname = ""; }
+    else if tname == "str" { kind = TypeKind::Str; tname = ""; }
+    else if tname == "bytes" { kind = TypeKind::Bytes; tname = ""; }
+    else if tname == "void" { kind = TypeKind::Void; tname = ""; }
+    else if tname == "i8" { kind = TypeKind::I8; tname = ""; }
+    else if tname == "u8" { kind = TypeKind::U8; tname = ""; }
+    else if tname == "i16" { kind = TypeKind::I16; tname = ""; }
+    else if tname == "u16" { kind = TypeKind::U16; tname = ""; }
+    else if tname == "i32" { kind = TypeKind::I32; tname = ""; }
+    else if tname == "u32" { kind = TypeKind::U32; tname = ""; }
+    else if tname == "u64" { kind = TypeKind::U64; tname = ""; }
+    return add_type(p.prog, TypeNode {
+        kind: kind,
+        name: tname,
+        elem: -1,
+    });
+}
+
+fn parse_block(p: Parser) -> int {
+    let tok = p_expect(p, TokenKind::LBrace, "'{'");
+    let stmts: [int] = [];
+    while !p_check(p, TokenKind::RBrace) && !p_check(p, TokenKind::Eof) {
+        push(stmts, parse_stmt(p));
+    }
+    p_expect(p, TokenKind::RBrace, "'}'");
+    let node = make_stmt(StmtKind::Block, p.file, tok.line, tok.col);
+    node.stmts = stmts;
+    return add_stmt(p.prog, node);
+}
+
+fn parse_stmt(p: Parser) -> int {
+    let k = p_cur(p).kind;
+    if k == TokenKind::LBrace {
+        return parse_block(p);
+    }
+    if k == TokenKind::KwLet {
+        let tok = p_advance(p);
+        let name = p_expect(p, TokenKind::Ident, "variable name");
+        let type_ann = -1;
+        if p_eat(p, TokenKind::Colon) {
+            type_ann = parse_type(p);
+        }
+        p_expect(p, TokenKind::Eq, "'='");
+        let expr = parse_expr(p, true);
+        p_expect(p, TokenKind::Semi, "';'");
+        let s = make_stmt(StmtKind::Let, p.file, tok.line, tok.col);
+        s.name = name.text;
+        s.type_ann = type_ann;
+        s.expr = expr;
+        return add_stmt(p.prog, s);
+    }
+    if k == TokenKind::KwIf {
+        return parse_if(p);
+    }
+    if k == TokenKind::KwWhile {
+        let tok = p_advance(p);
+        let cond = parse_expr(p, false);
+        let body = parse_block(p);
+        let s = make_stmt(StmtKind::While, p.file, tok.line, tok.col);
+        s.expr = cond;
+        s.body = body;
+        return add_stmt(p.prog, s);
+    }
+    if k == TokenKind::KwFor {
+        let tok = p_advance(p);
+        let v = p_expect(p, TokenKind::Ident, "loop variable");
+        p_expect(p, TokenKind::KwIn, "'in'");
+        let start = parse_expr(p, false);
+        p_expect(p, TokenKind::DotDot, "'..'");
+        let end = parse_expr(p, false);
+        let body = parse_block(p);
+        let s = make_stmt(StmtKind::For, p.file, tok.line, tok.col);
+        s.name = v.text;
+        s.target_expr = start;
+        s.index_expr = end;
+        s.body = body;
+        return add_stmt(p.prog, s);
+    }
+    if k == TokenKind::KwBreak {
+        let tok = p_advance(p);
+        p_expect(p, TokenKind::Semi, "';'");
+        return add_stmt(p.prog, make_stmt(StmtKind::Break, p.file, tok.line, tok.col));
+    }
+    if k == TokenKind::KwContinue {
+        let tok = p_advance(p);
+        p_expect(p, TokenKind::Semi, "';'");
+        return add_stmt(p.prog, make_stmt(StmtKind::Continue, p.file, tok.line, tok.col));
+    }
+    if k == TokenKind::KwReturn {
+        let tok = p_advance(p);
+        let expr = -1;
+        if !p_check(p, TokenKind::Semi) {
+            expr = parse_expr(p, true);
+        }
+        p_expect(p, TokenKind::Semi, "';'");
+        let s = make_stmt(StmtKind::Return, p.file, tok.line, tok.col);
+        s.expr = expr;
+        return add_stmt(p.prog, s);
+    }
+    if k == TokenKind::KwMatch {
+        return parse_match(p);
+    }
+
+    let start_tok = p_cur(p);
+    let lhs = parse_expr(p, true);
+    let compound_op = -1;
+    if p_eat(p, TokenKind::Eq) { compound_op = 0; }
+    else if p_eat(p, TokenKind::PlusEq) { compound_op = 1; }
+    else if p_eat(p, TokenKind::MinusEq) { compound_op = 2; }
+
+    if compound_op >= 0 {
+        let rhs = parse_expr(p, true);
+        p_expect(p, TokenKind::Semi, "';'");
+        let lhs_node = p.prog.exprs[lhs];
+        if lhs_node.kind == ExprKind::Ident {
+            let s = make_stmt(StmtKind::Assign, p.file, start_tok.line, start_tok.col);
+            s.name = lhs_node.str_val;
+            s.expr = rhs;
+            s.compound_op = compound_op;
+            return add_stmt(p.prog, s);
+        }
+        if lhs_node.kind == ExprKind::Field {
+            let s = make_stmt(StmtKind::AssignField, p.file, start_tok.line, start_tok.col);
+            s.target_expr = lhs_node.left;
+            s.name = lhs_node.str_val;
+            s.expr = rhs;
+            s.compound_op = compound_op;
+            return add_stmt(p.prog, s);
+        }
+        if lhs_node.kind == ExprKind::Index {
+            let s = make_stmt(StmtKind::AssignIndex, p.file, start_tok.line, start_tok.col);
+            s.target_expr = lhs_node.left;
+            s.index_expr = lhs_node.right;
+            s.expr = rhs;
+            s.compound_op = compound_op;
+            return add_stmt(p.prog, s);
+        }
+        fail(loc_str(p.file, start_tok.line, start_tok.col) + ": invalid assignment target");
+        return -1;
+    }
+
+    p_expect(p, TokenKind::Semi, "';'");
+    let s = make_stmt(StmtKind::ExprStmt, p.file, start_tok.line, start_tok.col);
+    s.expr = lhs;
+    return add_stmt(p.prog, s);
+}
+
+fn parse_if(p: Parser) -> int {
+    let tok = p_expect(p, TokenKind::KwIf, "'if'");
+    let cond = parse_expr(p, false);
+    let then_body = parse_block(p);
+    let else_body = -1;
+    if p_eat(p, TokenKind::KwElse) {
+        if p_check(p, TokenKind::KwIf) {
+            else_body = parse_if(p);
+        } else {
+            else_body = parse_block(p);
+        }
+    }
+    let s = make_stmt(StmtKind::If, p.file, tok.line, tok.col);
+    s.expr = cond;
+    s.body = then_body;
+    s.else_body = else_body;
+    return add_stmt(p.prog, s);
+}
+
+fn parse_match(p: Parser) -> int {
+    let tok = p_expect(p, TokenKind::KwMatch, "'match'");
+    let scrutinee = parse_expr(p, false);
+    p_expect(p, TokenKind::LBrace, "'{'");
+    let arms: [MatchArm] = [];
+    while !p_check(p, TokenKind::RBrace) && !p_check(p, TokenKind::Eof) {
+        let is_wild = false;
+        let pat_expr = -1;
+        if p_check(p, TokenKind::Ident) && p_cur(p).text == "_" {
+            p_advance(p);
+            is_wild = true;
+        } else {
+            pat_expr = parse_expr(p, false);
+        }
+        p_expect(p, TokenKind::FatArrow, "'=>'");
+        let body = -1;
+        if p_check(p, TokenKind::LBrace) {
+            body = parse_block(p);
+        } else {
+            let st = parse_stmt(p);
+            let blk = make_stmt(StmtKind::Block, p.file, tok.line, tok.col);
+            push(blk.stmts, st);
+            body = add_stmt(p.prog, blk);
+        }
+        p_eat(p, TokenKind::Comma);
+        push(arms, MatchArm {
+            is_wildcard: is_wild,
+            pat_expr: pat_expr,
+            body: body,
+        });
+    }
+    p_expect(p, TokenKind::RBrace, "'}'");
+    let s = make_stmt(StmtKind::Match, p.file, tok.line, tok.col);
+    s.expr = scrutinee;
+    s.arms = arms;
+    return add_stmt(p.prog, s);
+}
+
+fn parse_expr(p: Parser, allow_struct: bool) -> int {
+    return parse_or(p, allow_struct);
+}
+
+fn parse_or(p: Parser, allow_struct: bool) -> int {
+    let left = parse_and(p, allow_struct);
+    while p_check(p, TokenKind::PipePipe) {
+        let tok = p_advance(p);
+        let right = parse_and(p, allow_struct);
+        let e = make_expr(ExprKind::Binary, p.file, tok.line, tok.col);
+        e.bin_op = BinOp::Or;
+        e.left = left;
+        e.right = right;
+        left = add_expr(p.prog, e);
+    }
+    return left;
+}
+
+fn parse_and(p: Parser, allow_struct: bool) -> int {
+    let left = parse_bitor(p, allow_struct);
+    while p_check(p, TokenKind::AmpAmp) {
+        let tok = p_advance(p);
+        let right = parse_bitor(p, allow_struct);
+        let e = make_expr(ExprKind::Binary, p.file, tok.line, tok.col);
+        e.bin_op = BinOp::And;
+        e.left = left;
+        e.right = right;
+        left = add_expr(p.prog, e);
+    }
+    return left;
+}
+
+fn parse_bitor(p: Parser, allow_struct: bool) -> int {
+    let left = parse_bitxor(p, allow_struct);
+    while p_check(p, TokenKind::Pipe) {
+        let tok = p_advance(p);
+        let right = parse_bitxor(p, allow_struct);
+        let e = make_expr(ExprKind::Binary, p.file, tok.line, tok.col);
+        e.bin_op = BinOp::BitOr;
+        e.left = left;
+        e.right = right;
+        left = add_expr(p.prog, e);
+    }
+    return left;
+}
+
+fn parse_bitxor(p: Parser, allow_struct: bool) -> int {
+    let left = parse_bitand(p, allow_struct);
+    while p_check(p, TokenKind::Caret) {
+        let tok = p_advance(p);
+        let right = parse_bitand(p, allow_struct);
+        let e = make_expr(ExprKind::Binary, p.file, tok.line, tok.col);
+        e.bin_op = BinOp::BitXor;
+        e.left = left;
+        e.right = right;
+        left = add_expr(p.prog, e);
+    }
+    return left;
+}
+
+fn parse_bitand(p: Parser, allow_struct: bool) -> int {
+    let left = parse_eq(p, allow_struct);
+    while p_check(p, TokenKind::Amp) {
+        let tok = p_advance(p);
+        let right = parse_eq(p, allow_struct);
+        let e = make_expr(ExprKind::Binary, p.file, tok.line, tok.col);
+        e.bin_op = BinOp::BitAnd;
+        e.left = left;
+        e.right = right;
+        left = add_expr(p.prog, e);
+    }
+    return left;
+}
+
+fn parse_eq(p: Parser, allow_struct: bool) -> int {
+    let left = parse_cmp(p, allow_struct);
+    while p_check(p, TokenKind::EqEq) || p_check(p, TokenKind::BangEq) {
+        let tok = p_advance(p);
+        let op = BinOp::Eq;
+        if tok.kind == TokenKind::BangEq {
+            op = BinOp::Ne;
+        }
+        let right = parse_cmp(p, allow_struct);
+        let e = make_expr(ExprKind::Binary, p.file, tok.line, tok.col);
+        e.bin_op = op;
+        e.left = left;
+        e.right = right;
+        left = add_expr(p.prog, e);
+    }
+    return left;
+}
+
+fn parse_cmp(p: Parser, allow_struct: bool) -> int {
+    let left = parse_shift(p, allow_struct);
+    while p_check(p, TokenKind::Lt) || p_check(p, TokenKind::LtEq) || p_check(p, TokenKind::Gt) || p_check(p, TokenKind::GtEq) {
+        let tok = p_advance(p);
+        let op = BinOp::Lt;
+        if tok.kind == TokenKind::LtEq { op = BinOp::Le; }
+        else if tok.kind == TokenKind::Gt { op = BinOp::Gt; }
+        else if tok.kind == TokenKind::GtEq { op = BinOp::Ge; }
+        let right = parse_shift(p, allow_struct);
+        let e = make_expr(ExprKind::Binary, p.file, tok.line, tok.col);
+        e.bin_op = op;
+        e.left = left;
+        e.right = right;
+        left = add_expr(p.prog, e);
+    }
+    return left;
+}
+
+fn parse_shift(p: Parser, allow_struct: bool) -> int {
+    let left = parse_add(p, allow_struct);
+    while p_check(p, TokenKind::Shl) || p_check(p, TokenKind::Shr) {
+        let tok = p_advance(p);
+        let op = BinOp::Shl;
+        if tok.kind == TokenKind::Shr { op = BinOp::Shr; }
+        let right = parse_add(p, allow_struct);
+        let e = make_expr(ExprKind::Binary, p.file, tok.line, tok.col);
+        e.bin_op = op;
+        e.left = left;
+        e.right = right;
+        left = add_expr(p.prog, e);
+    }
+    return left;
+}
+
+fn parse_add(p: Parser, allow_struct: bool) -> int {
+    let left = parse_mul(p, allow_struct);
+    while p_check(p, TokenKind::Plus) || p_check(p, TokenKind::Minus) {
+        let tok = p_advance(p);
+        let op = BinOp::Add;
+        if tok.kind == TokenKind::Minus { op = BinOp::Sub; }
+        let right = parse_mul(p, allow_struct);
+        let e = make_expr(ExprKind::Binary, p.file, tok.line, tok.col);
+        e.bin_op = op;
+        e.left = left;
+        e.right = right;
+        left = add_expr(p.prog, e);
+    }
+    return left;
+}
+
+fn parse_mul(p: Parser, allow_struct: bool) -> int {
+    let left = parse_cast(p, allow_struct);
+    while p_check(p, TokenKind::Star) || p_check(p, TokenKind::Slash) || p_check(p, TokenKind::Percent) {
+        let tok = p_advance(p);
+        let op = BinOp::Mul;
+        if tok.kind == TokenKind::Slash { op = BinOp::Div; }
+        else if tok.kind == TokenKind::Percent { op = BinOp::Mod; }
+        let right = parse_cast(p, allow_struct);
+        let e = make_expr(ExprKind::Binary, p.file, tok.line, tok.col);
+        e.bin_op = op;
+        e.left = left;
+        e.right = right;
+        left = add_expr(p.prog, e);
+    }
+    return left;
+}
+
+fn parse_cast(p: Parser, allow_struct: bool) -> int {
+    let left = parse_unary(p, allow_struct);
+    while p_check(p, TokenKind::KwAs) {
+        let tok = p_advance(p);
+        let ty = parse_type(p);
+        let e = make_expr(ExprKind::Cast, p.file, tok.line, tok.col);
+        e.left = left;
+        e.target_type = ty;
+        left = add_expr(p.prog, e);
+    }
+    return left;
+}
+
+fn parse_unary(p: Parser, allow_struct: bool) -> int {
+    let k = p_cur(p).kind;
+    if k == TokenKind::Minus || k == TokenKind::Bang || k == TokenKind::Tilde {
+        let tok = p_advance(p);
+        let uop = UnaryOp::Neg;
+        if k == TokenKind::Bang { uop = UnaryOp::Not; }
+        else if k == TokenKind::Tilde { uop = UnaryOp::BitNot; }
+        let inner = parse_unary(p, allow_struct);
+        let e = make_expr(ExprKind::Unary, p.file, tok.line, tok.col);
+        e.unary_op = uop;
+        e.left = inner;
+        return add_expr(p.prog, e);
+    }
+    return parse_postfix(p, allow_struct);
+}
+
+fn parse_postfix(p: Parser, allow_struct: bool) -> int {
+    let expr = parse_primary(p, allow_struct);
+    while true {
+        if p_check(p, TokenKind::LParen) {
+            let tok = p_advance(p);
+            let call_args: [int] = [];
+            while !p_check(p, TokenKind::RParen) && !p_check(p, TokenKind::Eof) {
+                push(call_args, parse_expr(p, true));
+                if !p_eat(p, TokenKind::Comma) {
+                    break;
+                }
+            }
+            p_expect(p, TokenKind::RParen, "')'");
+            let e = make_expr(ExprKind::Call, p.file, tok.line, tok.col);
+            e.left = expr;
+            e.args = call_args;
+            expr = add_expr(p.prog, e);
+        } else if p_check(p, TokenKind::LBracket) {
+            let tok = p_advance(p);
+            let idx = parse_expr(p, true);
+            p_expect(p, TokenKind::RBracket, "']'");
+            let e = make_expr(ExprKind::Index, p.file, tok.line, tok.col);
+            e.left = expr;
+            e.right = idx;
+            expr = add_expr(p.prog, e);
+        } else if p_check(p, TokenKind::Dot) {
+            let tok = p_advance(p);
+            let fname = p_expect(p, TokenKind::Ident, "field name");
+            let e = make_expr(ExprKind::Field, p.file, tok.line, tok.col);
+            e.left = expr;
+            e.str_val = fname.text;
+            expr = add_expr(p.prog, e);
+        } else {
+            break;
+        }
+    }
+    return expr;
+}
+
+fn parse_primary(p: Parser, allow_struct: bool) -> int {
+    let tok = p_cur(p);
+    if tok.kind == TokenKind::IntLit {
+        p_advance(p);
+        let e = make_expr(ExprKind::IntLit, p.file, tok.line, tok.col);
+        e.int_val = tok.int_val;
+        return add_expr(p.prog, e);
+    }
+    if tok.kind == TokenKind::KwTrue {
+        p_advance(p);
+        let e = make_expr(ExprKind::BoolLit, p.file, tok.line, tok.col);
+        e.int_val = 1;
+        return add_expr(p.prog, e);
+    }
+    if tok.kind == TokenKind::KwFalse {
+        p_advance(p);
+        let e = make_expr(ExprKind::BoolLit, p.file, tok.line, tok.col);
+        e.int_val = 0;
+        return add_expr(p.prog, e);
+    }
+    if tok.kind == TokenKind::StrLit {
+        p_advance(p);
+        let e = make_expr(ExprKind::StrLit, p.file, tok.line, tok.col);
+        e.str_val = tok.text;
+        return add_expr(p.prog, e);
+    }
+    if tok.kind == TokenKind::LParen {
+        p_advance(p);
+        let inner = parse_expr(p, true);
+        p_expect(p, TokenKind::RParen, "')'");
+        return inner;
+    }
+    if tok.kind == TokenKind::LBracket {
+        p_advance(p);
+        let elems: [int] = [];
+        while !p_check(p, TokenKind::RBracket) && !p_check(p, TokenKind::Eof) {
+            push(elems, parse_expr(p, true));
+            if !p_eat(p, TokenKind::Comma) {
+                break;
+            }
+        }
+        p_expect(p, TokenKind::RBracket, "']'");
+        let e = make_expr(ExprKind::ArrayLit, p.file, tok.line, tok.col);
+        e.args = elems;
+        return add_expr(p.prog, e);
+    }
+    if tok.kind == TokenKind::Ident {
+        p_advance(p);
+        if (tok.text == "sizeof" || tok.text == "alignof") && p_check(p, TokenKind::LParen) {
+            p_advance(p);
+            let ty = parse_type(p);
+            p_expect(p, TokenKind::RParen, "')'");
+            let ek = ExprKind::SizeOf;
+            if tok.text == "alignof" { ek = ExprKind::AlignOf; }
+            let e = make_expr(ek, p.file, tok.line, tok.col);
+            e.target_type = ty;
+            return add_expr(p.prog, e);
+        }
+        if tok.text == "offsetof" && p_check(p, TokenKind::LParen) {
+            p_advance(p);
+            let sname = p_expect(p, TokenKind::Ident, "struct name");
+            p_expect(p, TokenKind::Comma, "','");
+            let fname = p_expect(p, TokenKind::Ident, "field name");
+            p_expect(p, TokenKind::RParen, "')'");
+            let e = make_expr(ExprKind::OffsetOf, p.file, tok.line, tok.col);
+            e.str_val = sname.text;
+            e.str_val2 = fname.text;
+            return add_expr(p.prog, e);
+        }
+        if p_check(p, TokenKind::ColonColon) {
+            p_advance(p);
+            let variant = p_expect(p, TokenKind::Ident, "enum variant");
+            let e = make_expr(ExprKind::EnumVariant, p.file, tok.line, tok.col);
+            e.str_val = tok.text;
+            e.str_val2 = variant.text;
+            return add_expr(p.prog, e);
+        }
+        if allow_struct && p_check(p, TokenKind::LBrace) {
+            let p1 = p_peek(p, 1);
+            let p2 = p_peek(p, 2);
+            let is_sl = (p1.kind == TokenKind::RBrace) || (p1.kind == TokenKind::Ident && p2.kind == TokenKind::Colon);
+            if is_sl {
+                p_advance(p);
+                let fnames: [str] = [];
+                let fvals: [int] = [];
+                while !p_check(p, TokenKind::RBrace) && !p_check(p, TokenKind::Eof) {
+                    let fnm = p_expect(p, TokenKind::Ident, "struct field name");
+                    p_expect(p, TokenKind::Colon, "':'");
+                    let fv = parse_expr(p, true);
+                    push(fnames, fnm.text);
+                    push(fvals, fv);
+                    if !p_eat(p, TokenKind::Comma) {
+                        break;
+                    }
+                }
+                p_expect(p, TokenKind::RBrace, "'}'");
+                let e = make_expr(ExprKind::StructLit, p.file, tok.line, tok.col);
+                e.str_val = tok.text;
+                e.field_names = fnames;
+                e.args = fvals;
+                return add_expr(p.prog, e);
+            }
+        }
+        let e = make_expr(ExprKind::Ident, p.file, tok.line, tok.col);
+        e.str_val = tok.text;
+        return add_expr(p.prog, e);
+    }
+    fail(loc_str(p.file, tok.line, tok.col) + ": unexpected token in expression");
+    return -1;
+}

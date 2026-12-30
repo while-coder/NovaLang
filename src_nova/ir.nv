@@ -1,0 +1,780 @@
+import "ast.nv";
+import "checker.nv";
+
+const RT_ALLOC: int = 0;
+const RT_PRINT: int = 1;
+const RT_PRINTLN: int = 2;
+const RT_EPRINTLN: int = 3;
+const RT_PRINT_INT: int = 4;
+const RT_PRINTLN_INT: int = 5;
+const RT_STR_LEN: int = 6;
+const RT_STR_BYTE: int = 7;
+const RT_STR_EQ: int = 8;
+const RT_STR_CONCAT: int = 9;
+const RT_STR_SLICE: int = 10;
+const RT_STR_FROM_BYTE: int = 11;
+const RT_INT_TO_STR: int = 12;
+const RT_STR_TO_INT: int = 13;
+const RT_VEC_NEW: int = 14;
+const RT_VEC_LEN: int = 15;
+const RT_VEC_PUSH: int = 16;
+const RT_VEC_POP: int = 17;
+const RT_VEC_GET: int = 18;
+const RT_VEC_SET: int = 19;
+const RT_BYTES_NEW: int = 20;
+const RT_BYTES_LEN: int = 21;
+const RT_BYTES_PUSH: int = 22;
+const RT_BYTES_GET: int = 23;
+const RT_BYTES_SET: int = 24;
+const RT_BYTES_APPEND: int = 25;
+const RT_BYTES_TO_STR: int = 26;
+const RT_FILE_EXISTS: int = 27;
+const RT_READ_FILE: int = 28;
+const RT_WRITE_FILE: int = 29;
+const RT_WRITE_BYTES: int = 30;
+const RT_ARGS: int = 31;
+const RT_SET_ARGS: int = 32;
+const RT_EXIT: int = 33;
+const RT_CLOCK_MS: int = 34;
+const RT_JIT_EXEC: int = 35;
+const RT_HEAP_BYTES: int = 36;
+const RT_UINT_TO_STR: int = 37;
+const RT_ASSERT: int = 38;
+const RT_COUNT: int = 39;
+
+enum OpCode {
+    PushInt,
+    PushStr,
+    LoadLocal,
+    StoreLocal,
+    Pop,
+    Dup,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    UDiv,
+    UMod,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    UShr,
+    Neg,
+    BitNot,
+    LogNot,
+    Narrow,
+    CmpEq,
+    CmpNe,
+    CmpLt,
+    CmpLe,
+    CmpGt,
+    CmpGe,
+    UCmpLt,
+    UCmpLe,
+    UCmpGt,
+    UCmpGe,
+    Jump,
+    JumpIfFalse,
+    JumpIfTrue,
+    Call,
+    CallRt,
+    Ret,
+    LoadField,
+    StoreField,
+}
+
+struct Op {
+    code: OpCode,
+    arg0: int,
+    arg1: int,
+}
+
+struct IrFunc {
+    name: str,
+    param_count: int,
+    local_count: int,
+    ops: [Op],
+}
+
+struct IrTest {
+    name: str,
+    func_id: int,
+}
+
+struct IrModule {
+    strings: [str],
+    funcs: [IrFunc],
+    tests: [IrTest],
+    main_func_id: int,
+}
+
+struct LocalBinding {
+    name: str,
+    slot: int,
+    depth: int,
+}
+
+struct LoopCtx {
+    break_patches: [int],
+    continue_patches: [int],
+}
+
+struct Lowerer {
+    prog: Program,
+    info: CheckedInfo,
+    strings: [str],
+    ops: [Op],
+    locals: [LocalBinding],
+    scope_depth: int,
+    next_slot: int,
+    loops: [LoopCtx],
+}
+
+fn l_intern_str(l: Lowerer, s: str) -> int {
+    for i in 0..len(l.strings) {
+        if l.strings[i] == s {
+            return i;
+        }
+    }
+    let id = len(l.strings);
+    push(l.strings, s);
+    return id;
+}
+
+fn l_emit(l: Lowerer, code: OpCode, arg0: int, arg1: int) -> int {
+    let idx = len(l.ops);
+    push(l.ops, Op { code: code, arg0: arg0, arg1: arg1 });
+    return idx;
+}
+
+fn l_patch_jump(l: Lowerer, idx: int, target: int) {
+    l.ops[idx].arg0 = target;
+}
+
+fn l_push_scope(l: Lowerer) {
+    l.scope_depth += 1;
+}
+
+fn l_pop_scope(l: Lowerer) {
+    while len(l.locals) > 0 {
+        let top = l.locals[len(l.locals) - 1];
+        if top.depth == l.scope_depth {
+            pop(l.locals);
+        } else {
+            break;
+        }
+    }
+    l.scope_depth -= 1;
+}
+
+fn l_alloc_local(l: Lowerer, name: str) -> int {
+    let slot = l.next_slot;
+    l.next_slot += 1;
+    push(l.locals, LocalBinding { name: name, slot: slot, depth: l.scope_depth });
+    return slot;
+}
+
+fn l_alloc_temp(l: Lowerer) -> int {
+    let slot = l.next_slot;
+    l.next_slot += 1;
+    return slot;
+}
+
+fn l_find_local(l: Lowerer, name: str) -> int {
+    let i = len(l.locals) - 1;
+    while i >= 0 {
+        if l.locals[i].name == name {
+            return l.locals[i].slot;
+        }
+        i -= 1;
+    }
+    return -1;
+}
+
+fn lower(prog: Program, info: CheckedInfo) -> IrModule {
+    let l = Lowerer {
+        prog: prog,
+        info: info,
+        strings: [],
+        ops: [],
+        locals: [],
+        scope_depth: 0,
+        next_slot: 0,
+        loops: [],
+    };
+    let ir_funcs: [IrFunc] = [];
+
+    for i in 0..len(prog.funcs) {
+        let fd = prog.funcs[i];
+        let fi = info.funcs[i];
+        l.ops = [];
+        l.locals = [];
+        l.scope_depth = 0;
+        l.next_slot = 0;
+        l.loops = [];
+
+        l_push_scope(l);
+        for j in 0..len(fi.param_names) {
+            l_alloc_local(l, fi.param_names[j]);
+        }
+        lower_stmt(l, fd.body);
+        l_pop_scope(l);
+
+        let ends_ret = false;
+        if len(l.ops) > 0 && l.ops[len(l.ops) - 1].code == OpCode::Ret {
+            ends_ret = true;
+        }
+        if !ends_ret {
+            l_emit(l, OpCode::PushInt, 0, 0);
+            l_emit(l, OpCode::Ret, 0, 0);
+        }
+
+        push(ir_funcs, IrFunc {
+            name: fd.name,
+            param_count: len(fi.param_names),
+            local_count: l.next_slot,
+            ops: l.ops,
+        });
+    }
+
+    let ir_tests: [IrTest] = [];
+    for i in 0..len(prog.tests) {
+        let td = prog.tests[i];
+        l.ops = [];
+        l.locals = [];
+        l.scope_depth = 0;
+        l.next_slot = 0;
+        l.loops = [];
+
+        l_push_scope(l);
+        lower_stmt(l, td.body);
+        l_pop_scope(l);
+
+        let ends_ret = false;
+        if len(l.ops) > 0 && l.ops[len(l.ops) - 1].code == OpCode::Ret {
+            ends_ret = true;
+        }
+        if !ends_ret {
+            l_emit(l, OpCode::PushInt, 0, 0);
+            l_emit(l, OpCode::Ret, 0, 0);
+        }
+
+        let fid = len(ir_funcs);
+        push(ir_funcs, IrFunc {
+            name: "__test_" + int_to_str(i),
+            param_count: 0,
+            local_count: l.next_slot,
+            ops: l.ops,
+        });
+        push(ir_tests, IrTest { name: td.name, func_id: fid });
+    }
+
+    return IrModule {
+        strings: l.strings,
+        funcs: ir_funcs,
+        tests: ir_tests,
+        main_func_id: info.main_fn_id,
+    };
+}
+
+fn l_emit_narrow(l: Lowerer, ty: int) {
+    let nm = narrow_mode(ty);
+    if nm >= 0 {
+        l_emit(l, OpCode::Narrow, nm, 0);
+    }
+}
+
+fn lower_stmt(l: Lowerer, stmt_id: int) {
+    let s = l.prog.stmts[stmt_id];
+    if s.kind == StmtKind::Block {
+        l_push_scope(l);
+        for i in 0..len(s.stmts) {
+            lower_stmt(l, s.stmts[i]);
+        }
+        l_pop_scope(l);
+        return;
+    }
+    if s.kind == StmtKind::Let {
+        lower_expr(l, s.expr);
+        let slot = l_alloc_local(l, s.name);
+        l_emit(l, OpCode::StoreLocal, slot, 0);
+        return;
+    }
+    if s.kind == StmtKind::Assign {
+        let slot = l_find_local(l, s.name);
+        if s.compound_op == 0 {
+            lower_expr(l, s.expr);
+            l_emit(l, OpCode::StoreLocal, slot, 0);
+        } else {
+            let rhs_ty = l.prog.exprs[s.expr].resolved_type;
+            l_emit(l, OpCode::LoadLocal, slot, 0);
+            lower_expr(l, s.expr);
+            if s.compound_op == 1 {
+                if rhs_ty == TY_STR {
+                    l_emit(l, OpCode::CallRt, RT_STR_CONCAT, 2);
+                } else {
+                    l_emit(l, OpCode::Add, 0, 0);
+                }
+            } else {
+                l_emit(l, OpCode::Sub, 0, 0);
+            }
+            l_emit_narrow(l, rhs_ty);
+            l_emit(l, OpCode::StoreLocal, slot, 0);
+        }
+        return;
+    }
+    if s.kind == StmtKind::AssignField {
+        let obj_ty = l.prog.exprs[s.target_expr].resolved_type;
+        let sid = l.info.types[obj_ty].id;
+        let fid = find_field(l.info, sid, s.name);
+        let fld = l.info.structs[sid].fields[fid];
+        if s.compound_op == 0 {
+            lower_expr(l, s.target_expr);
+            lower_expr(l, s.expr);
+            l_emit(l, OpCode::StoreField, fld.byte_offset, fld.byte_size);
+        } else {
+            let rhs_ty = l.prog.exprs[s.expr].resolved_type;
+            let tmp = l_alloc_temp(l);
+            lower_expr(l, s.target_expr);
+            l_emit(l, OpCode::StoreLocal, tmp, 0);
+            l_emit(l, OpCode::LoadLocal, tmp, 0);
+            l_emit(l, OpCode::LoadLocal, tmp, 0);
+            l_emit(l, OpCode::LoadField, fld.byte_offset, field_load_mode(fld.ty));
+            lower_expr(l, s.expr);
+            if s.compound_op == 1 {
+                if rhs_ty == TY_STR {
+                    l_emit(l, OpCode::CallRt, RT_STR_CONCAT, 2);
+                } else {
+                    l_emit(l, OpCode::Add, 0, 0);
+                }
+            } else {
+                l_emit(l, OpCode::Sub, 0, 0);
+            }
+            l_emit_narrow(l, rhs_ty);
+            l_emit(l, OpCode::StoreField, fld.byte_offset, fld.byte_size);
+        }
+        return;
+    }
+    if s.kind == StmtKind::AssignIndex {
+        let arr_ty = l.prog.exprs[s.target_expr].resolved_type;
+        let is_bytes = l.info.types[arr_ty].kind == SemTypeKind::Bytes;
+        let get_rt = RT_VEC_GET;
+        let set_rt = RT_VEC_SET;
+        if is_bytes {
+            get_rt = RT_BYTES_GET;
+            set_rt = RT_BYTES_SET;
+        }
+        if s.compound_op == 0 {
+            lower_expr(l, s.target_expr);
+            lower_expr(l, s.index_expr);
+            lower_expr(l, s.expr);
+            l_emit(l, OpCode::CallRt, set_rt, 3);
+            l_emit(l, OpCode::Pop, 0, 0);
+        } else {
+            let rhs_ty = l.prog.exprs[s.expr].resolved_type;
+            let t_arr = l_alloc_temp(l);
+            let t_idx = l_alloc_temp(l);
+            lower_expr(l, s.target_expr);
+            l_emit(l, OpCode::StoreLocal, t_arr, 0);
+            lower_expr(l, s.index_expr);
+            l_emit(l, OpCode::StoreLocal, t_idx, 0);
+            l_emit(l, OpCode::LoadLocal, t_arr, 0);
+            l_emit(l, OpCode::LoadLocal, t_idx, 0);
+            l_emit(l, OpCode::LoadLocal, t_arr, 0);
+            l_emit(l, OpCode::LoadLocal, t_idx, 0);
+            l_emit(l, OpCode::CallRt, get_rt, 2);
+            lower_expr(l, s.expr);
+            if s.compound_op == 1 {
+                if rhs_ty == TY_STR {
+                    l_emit(l, OpCode::CallRt, RT_STR_CONCAT, 2);
+                } else {
+                    l_emit(l, OpCode::Add, 0, 0);
+                }
+            } else {
+                l_emit(l, OpCode::Sub, 0, 0);
+            }
+            l_emit_narrow(l, rhs_ty);
+            l_emit(l, OpCode::CallRt, set_rt, 3);
+            l_emit(l, OpCode::Pop, 0, 0);
+        }
+        return;
+    }
+    if s.kind == StmtKind::If {
+        lower_expr(l, s.expr);
+        let jf = l_emit(l, OpCode::JumpIfFalse, 0, 0);
+        lower_stmt(l, s.body);
+        if s.else_body >= 0 {
+            let je = l_emit(l, OpCode::Jump, 0, 0);
+            l_patch_jump(l, jf, len(l.ops));
+            lower_stmt(l, s.else_body);
+            l_patch_jump(l, je, len(l.ops));
+        } else {
+            l_patch_jump(l, jf, len(l.ops));
+        }
+        return;
+    }
+    if s.kind == StmtKind::While {
+        let cond_start = len(l.ops);
+        lower_expr(l, s.expr);
+        let exit_jump = l_emit(l, OpCode::JumpIfFalse, 0, 0);
+        push(l.loops, LoopCtx { break_patches: [], continue_patches: [] });
+        lower_stmt(l, s.body);
+        let lctx = pop(l.loops);
+        for i in 0..len(lctx.continue_patches) {
+            l_patch_jump(l, lctx.continue_patches[i], cond_start);
+        }
+        l_emit(l, OpCode::Jump, cond_start, 0);
+        let after = len(l.ops);
+        l_patch_jump(l, exit_jump, after);
+        for i in 0..len(lctx.break_patches) {
+            l_patch_jump(l, lctx.break_patches[i], after);
+        }
+        return;
+    }
+    if s.kind == StmtKind::For {
+        l_push_scope(l);
+        lower_expr(l, s.target_expr);
+        let var_slot = l_alloc_local(l, s.name);
+        l_emit(l, OpCode::StoreLocal, var_slot, 0);
+
+        lower_expr(l, s.index_expr);
+        let end_slot = l_alloc_temp(l);
+        l_emit(l, OpCode::StoreLocal, end_slot, 0);
+
+        let cond_start = len(l.ops);
+        l_emit(l, OpCode::LoadLocal, var_slot, 0);
+        l_emit(l, OpCode::LoadLocal, end_slot, 0);
+        l_emit(l, OpCode::CmpLt, 0, 0);
+        let exit_jump = l_emit(l, OpCode::JumpIfFalse, 0, 0);
+
+        push(l.loops, LoopCtx { break_patches: [], continue_patches: [] });
+        lower_stmt(l, s.body);
+        let lctx = pop(l.loops);
+
+        let inc_start = len(l.ops);
+        for i in 0..len(lctx.continue_patches) {
+            l_patch_jump(l, lctx.continue_patches[i], inc_start);
+        }
+        l_emit(l, OpCode::LoadLocal, var_slot, 0);
+        l_emit(l, OpCode::PushInt, 1, 0);
+        l_emit(l, OpCode::Add, 0, 0);
+        l_emit(l, OpCode::StoreLocal, var_slot, 0);
+        l_emit(l, OpCode::Jump, cond_start, 0);
+
+        let after = len(l.ops);
+        l_patch_jump(l, exit_jump, after);
+        for i in 0..len(lctx.break_patches) {
+            l_patch_jump(l, lctx.break_patches[i], after);
+        }
+        l_pop_scope(l);
+        return;
+    }
+    if s.kind == StmtKind::Break {
+        let j = l_emit(l, OpCode::Jump, 0, 0);
+        push(l.loops[len(l.loops) - 1].break_patches, j);
+        return;
+    }
+    if s.kind == StmtKind::Continue {
+        let j = l_emit(l, OpCode::Jump, 0, 0);
+        push(l.loops[len(l.loops) - 1].continue_patches, j);
+        return;
+    }
+    if s.kind == StmtKind::Return {
+        if s.expr >= 0 {
+            lower_expr(l, s.expr);
+        } else {
+            l_emit(l, OpCode::PushInt, 0, 0);
+        }
+        l_emit(l, OpCode::Ret, 0, 0);
+        return;
+    }
+    if s.kind == StmtKind::ExprStmt {
+        lower_expr(l, s.expr);
+        l_emit(l, OpCode::Pop, 0, 0);
+        return;
+    }
+    if s.kind == StmtKind::Match {
+        let scr_ty = l.prog.exprs[s.expr].resolved_type;
+        let scr_slot = l_alloc_temp(l);
+        lower_expr(l, s.expr);
+        l_emit(l, OpCode::StoreLocal, scr_slot, 0);
+        let end_jumps: [int] = [];
+        for i in 0..len(s.arms) {
+            let arm = s.arms[i];
+            if arm.is_wildcard {
+                lower_stmt(l, arm.body);
+                push(end_jumps, l_emit(l, OpCode::Jump, 0, 0));
+            } else {
+                l_emit(l, OpCode::LoadLocal, scr_slot, 0);
+                lower_expr(l, arm.pat_expr);
+                if scr_ty == TY_STR {
+                    l_emit(l, OpCode::CallRt, RT_STR_EQ, 2);
+                } else {
+                    l_emit(l, OpCode::CmpEq, 0, 0);
+                }
+                let jf = l_emit(l, OpCode::JumpIfFalse, 0, 0);
+                lower_stmt(l, arm.body);
+                push(end_jumps, l_emit(l, OpCode::Jump, 0, 0));
+                l_patch_jump(l, jf, len(l.ops));
+            }
+        }
+        let after = len(l.ops);
+        for i in 0..len(end_jumps) {
+            l_patch_jump(l, end_jumps[i], after);
+        }
+        return;
+    }
+}
+
+fn lower_expr(l: Lowerer, expr_id: int) {
+    let e = l.prog.exprs[expr_id];
+    if e.kind == ExprKind::IntLit {
+        l_emit(l, OpCode::PushInt, truncate_int(e.int_val, e.resolved_type), 0);
+        return;
+    }
+    if e.kind == ExprKind::BoolLit || e.kind == ExprKind::SizeOf || e.kind == ExprKind::AlignOf || e.kind == ExprKind::OffsetOf {
+        l_emit(l, OpCode::PushInt, e.int_val, 0);
+        return;
+    }
+    if e.kind == ExprKind::StrLit {
+        let sid = l_intern_str(l, e.str_val);
+        l_emit(l, OpCode::PushStr, sid, 0);
+        return;
+    }
+    if e.kind == ExprKind::Ident {
+        let slot = l_find_local(l, e.str_val);
+        if slot >= 0 {
+            l_emit(l, OpCode::LoadLocal, slot, 0);
+        } else {
+            let cid = find_const(l.info, e.str_val);
+            let cd = l.info.consts[cid];
+            if cd.ty == TY_STR {
+                let sid = l_intern_str(l, cd.str_val);
+                l_emit(l, OpCode::PushStr, sid, 0);
+            } else {
+                l_emit(l, OpCode::PushInt, cd.int_val, 0);
+            }
+        }
+        return;
+    }
+    if e.kind == ExprKind::Unary {
+        lower_expr(l, e.left);
+        if e.unary_op == UnaryOp::Neg { l_emit(l, OpCode::Neg, 0, 0); l_emit_narrow(l, e.resolved_type); }
+        else if e.unary_op == UnaryOp::Not { l_emit(l, OpCode::LogNot, 0, 0); }
+        else { l_emit(l, OpCode::BitNot, 0, 0); l_emit_narrow(l, e.resolved_type); }
+        return;
+    }
+    if e.kind == ExprKind::Binary {
+        if e.bin_op == BinOp::And {
+            lower_expr(l, e.left);
+            l_emit(l, OpCode::Dup, 0, 0);
+            let jf = l_emit(l, OpCode::JumpIfFalse, 0, 0);
+            l_emit(l, OpCode::Pop, 0, 0);
+            lower_expr(l, e.right);
+            l_patch_jump(l, jf, len(l.ops));
+            return;
+        }
+        if e.bin_op == BinOp::Or {
+            lower_expr(l, e.left);
+            l_emit(l, OpCode::Dup, 0, 0);
+            let jt = l_emit(l, OpCode::JumpIfTrue, 0, 0);
+            l_emit(l, OpCode::Pop, 0, 0);
+            lower_expr(l, e.right);
+            l_patch_jump(l, jt, len(l.ops));
+            return;
+        }
+        let lt = l.prog.exprs[e.left].resolved_type;
+        let uns = is_unsigned_type(lt);
+        lower_expr(l, e.left);
+        lower_expr(l, e.right);
+        let op = e.bin_op;
+        if op == BinOp::Add {
+            if lt == TY_STR { l_emit(l, OpCode::CallRt, RT_STR_CONCAT, 2); }
+            else { l_emit(l, OpCode::Add, 0, 0); l_emit_narrow(l, lt); }
+        }
+        else if op == BinOp::Sub { l_emit(l, OpCode::Sub, 0, 0); l_emit_narrow(l, lt); }
+        else if op == BinOp::Mul { l_emit(l, OpCode::Mul, 0, 0); l_emit_narrow(l, lt); }
+        else if op == BinOp::Div {
+            if uns { l_emit(l, OpCode::UDiv, 0, 0); } else { l_emit(l, OpCode::Div, 0, 0); }
+            l_emit_narrow(l, lt);
+        }
+        else if op == BinOp::Mod {
+            if uns { l_emit(l, OpCode::UMod, 0, 0); } else { l_emit(l, OpCode::Mod, 0, 0); }
+            l_emit_narrow(l, lt);
+        }
+        else if op == BinOp::BitAnd { l_emit(l, OpCode::BitAnd, 0, 0); }
+        else if op == BinOp::BitOr { l_emit(l, OpCode::BitOr, 0, 0); }
+        else if op == BinOp::BitXor { l_emit(l, OpCode::BitXor, 0, 0); }
+        else if op == BinOp::Shl { l_emit(l, OpCode::Shl, 0, 0); l_emit_narrow(l, lt); }
+        else if op == BinOp::Shr {
+            if uns { l_emit(l, OpCode::UShr, 0, 0); } else { l_emit(l, OpCode::Shr, 0, 0); }
+            l_emit_narrow(l, lt);
+        }
+        else if op == BinOp::Eq {
+            if lt == TY_STR { l_emit(l, OpCode::CallRt, RT_STR_EQ, 2); }
+            else { l_emit(l, OpCode::CmpEq, 0, 0); }
+        }
+        else if op == BinOp::Ne {
+            if lt == TY_STR {
+                l_emit(l, OpCode::CallRt, RT_STR_EQ, 2);
+                l_emit(l, OpCode::LogNot, 0, 0);
+            } else {
+                l_emit(l, OpCode::CmpNe, 0, 0);
+            }
+        }
+        else if op == BinOp::Lt { if uns { l_emit(l, OpCode::UCmpLt, 0, 0); } else { l_emit(l, OpCode::CmpLt, 0, 0); } }
+        else if op == BinOp::Le { if uns { l_emit(l, OpCode::UCmpLe, 0, 0); } else { l_emit(l, OpCode::CmpLe, 0, 0); } }
+        else if op == BinOp::Gt { if uns { l_emit(l, OpCode::UCmpGt, 0, 0); } else { l_emit(l, OpCode::CmpGt, 0, 0); } }
+        else if op == BinOp::Ge { if uns { l_emit(l, OpCode::UCmpGe, 0, 0); } else { l_emit(l, OpCode::CmpGe, 0, 0); } }
+        return;
+    }
+    if e.kind == ExprKind::Call {
+        let callee = l.prog.exprs[e.left];
+        let fname = callee.str_val;
+        for i in 0..len(e.args) {
+            lower_expr(l, e.args[i]);
+        }
+        if fname == "assert" {
+            if len(e.args) == 1 {
+                let sid = l_intern_str(l, "assertion failed");
+                l_emit(l, OpCode::PushStr, sid, 0);
+            }
+            l_emit(l, OpCode::CallRt, RT_ASSERT, 2);
+            return;
+        }
+        if is_builtin(fname) {
+            let rt_id = builtin_rt_id(l, fname, e.args);
+            l_emit(l, OpCode::CallRt, rt_id, len(e.args));
+        } else {
+            let fid = find_fn(l.info, fname);
+            l_emit(l, OpCode::Call, fid, len(e.args));
+        }
+        return;
+    }
+    if e.kind == ExprKind::Index {
+        let arr_ty = l.prog.exprs[e.left].resolved_type;
+        lower_expr(l, e.left);
+        lower_expr(l, e.right);
+        let k = l.info.types[arr_ty].kind;
+        if k == SemTypeKind::Array { l_emit(l, OpCode::CallRt, RT_VEC_GET, 2); }
+        else if k == SemTypeKind::Bytes { l_emit(l, OpCode::CallRt, RT_BYTES_GET, 2); }
+        else { l_emit(l, OpCode::CallRt, RT_STR_BYTE, 2); }
+        return;
+    }
+    if e.kind == ExprKind::Field {
+        let obj_ty = l.prog.exprs[e.left].resolved_type;
+        let sid = l.info.types[obj_ty].id;
+        let fid = find_field(l.info, sid, e.str_val);
+        let fld = l.info.structs[sid].fields[fid];
+        lower_expr(l, e.left);
+        l_emit(l, OpCode::LoadField, fld.byte_offset, field_load_mode(fld.ty));
+        return;
+    }
+    if e.kind == ExprKind::StructLit {
+        let sid = find_struct(l.info, e.str_val);
+        let sdef = l.info.structs[sid];
+        let tmp = l_alloc_temp(l);
+        l_emit(l, OpCode::PushInt, sdef.byte_size, 0);
+        l_emit(l, OpCode::CallRt, RT_ALLOC, 1);
+        l_emit(l, OpCode::StoreLocal, tmp, 0);
+        for i in 0..len(e.field_names) {
+            let fid = find_field(l.info, sid, e.field_names[i]);
+            let fld = sdef.fields[fid];
+            l_emit(l, OpCode::LoadLocal, tmp, 0);
+            lower_expr(l, e.args[i]);
+            l_emit(l, OpCode::StoreField, fld.byte_offset, fld.byte_size);
+        }
+        l_emit(l, OpCode::LoadLocal, tmp, 0);
+        return;
+    }
+    if e.kind == ExprKind::ArrayLit {
+        let tmp = l_alloc_temp(l);
+        l_emit(l, OpCode::CallRt, RT_VEC_NEW, 0);
+        l_emit(l, OpCode::StoreLocal, tmp, 0);
+        for i in 0..len(e.args) {
+            l_emit(l, OpCode::LoadLocal, tmp, 0);
+            lower_expr(l, e.args[i]);
+            l_emit(l, OpCode::CallRt, RT_VEC_PUSH, 2);
+            l_emit(l, OpCode::Pop, 0, 0);
+        }
+        l_emit(l, OpCode::LoadLocal, tmp, 0);
+        return;
+    }
+    if e.kind == ExprKind::EnumVariant {
+        let eid = find_enum(l.info, e.str_val);
+        let vid = find_variant(l.info, eid, e.str_val2);
+        l_emit(l, OpCode::PushInt, vid, 0);
+        return;
+    }
+    if e.kind == ExprKind::Cast {
+        lower_expr(l, e.left);
+        if e.resolved_type == TY_BOOL {
+            l_emit(l, OpCode::PushInt, 0, 0);
+            l_emit(l, OpCode::CmpNe, 0, 0);
+        } else {
+            l_emit_narrow(l, e.resolved_type);
+        }
+        return;
+    }
+}
+
+fn builtin_rt_id(l: Lowerer, fname: str, call_args: [int]) -> int {
+    if fname == "len" {
+        let arg_ty = l.prog.exprs[call_args[0]].resolved_type;
+        let k = l.info.types[arg_ty].kind;
+        if k == SemTypeKind::Str { return RT_STR_LEN; }
+        if k == SemTypeKind::Array { return RT_VEC_LEN; }
+        return RT_BYTES_LEN;
+    }
+    match fname {
+        "print" => { return RT_PRINT; }
+        "println" => { return RT_PRINTLN; }
+        "eprintln" => { return RT_EPRINTLN; }
+        "print_int" => { return RT_PRINT_INT; }
+        "println_int" => { return RT_PRINTLN_INT; }
+        "push" => { return RT_VEC_PUSH; }
+        "pop" => { return RT_VEC_POP; }
+        "str_byte" => { return RT_STR_BYTE; }
+        "str_slice" => { return RT_STR_SLICE; }
+        "str_from_byte" => { return RT_STR_FROM_BYTE; }
+        "int_to_str" => { return RT_INT_TO_STR; }
+        "uint_to_str" => { return RT_UINT_TO_STR; }
+        "str_to_int" => { return RT_STR_TO_INT; }
+        "bytes_new" => { return RT_BYTES_NEW; }
+        "bytes_len" => { return RT_BYTES_LEN; }
+        "bytes_push" => { return RT_BYTES_PUSH; }
+        "bytes_get" => { return RT_BYTES_GET; }
+        "bytes_set" => { return RT_BYTES_SET; }
+        "bytes_append" => { return RT_BYTES_APPEND; }
+        "bytes_to_str" => { return RT_BYTES_TO_STR; }
+        "file_exists" => { return RT_FILE_EXISTS; }
+        "read_file" => { return RT_READ_FILE; }
+        "write_file" => { return RT_WRITE_FILE; }
+        "write_bytes" => { return RT_WRITE_BYTES; }
+        "args" => { return RT_ARGS; }
+        "set_args" => { return RT_SET_ARGS; }
+        "exit" => { return RT_EXIT; }
+        "clock_ms" => { return RT_CLOCK_MS; }
+        "jit_exec" => { return RT_JIT_EXEC; }
+        "heap_bytes" => { return RT_HEAP_BYTES; }
+        _ => { return 0; }
+    }
+}
+
+fn disassemble(m: IrModule) {
+    println("; Strings (" + int_to_str(len(m.strings)) + "):");
+    for i in 0..len(m.strings) {
+        println(";   str[" + int_to_str(i) + "] = \"" + m.strings[i] + "\"");
+    }
+    for fi in 0..len(m.funcs) {
+        let f = m.funcs[fi];
+        println("\nfn #" + int_to_str(fi) + " " + f.name + " (params=" + int_to_str(f.param_count) + ", locals=" + int_to_str(f.local_count) + "):");
+        for ip in 0..len(f.ops) {
+            let op = f.ops[ip];
+            println("  " + int_to_str(ip) + ": op#" + int_to_str(op.code as int) + " " + int_to_str(op.arg0) + ", " + int_to_str(op.arg1));
+        }
+    }
+}

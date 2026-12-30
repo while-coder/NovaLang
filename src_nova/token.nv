@@ -1,0 +1,115 @@
+enum TokenKind {
+    Eof,
+    Ident,
+    IntLit,
+    StrLit,
+
+    // Keywords
+    KwFn,
+    KwLet,
+    KwConst,
+    KwStruct,
+    KwEnum,
+    KwImport,
+    KwIf,
+    KwElse,
+    KwWhile,
+    KwFor,
+    KwIn,
+    KwBreak,
+    KwContinue,
+    KwReturn,
+    KwMatch,
+    KwTrue,
+    KwFalse,
+    KwAs,
+
+    // Punctuation & delimiters
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    Comma,
+    Colon,
+    ColonColon,
+    Semi,
+    Dot,
+    DotDot,
+    Arrow,
+    FatArrow,
+
+    // Operators
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    PlusEq,
+    MinusEq,
+    Eq,
+    EqEq,
+    Bang,
+    BangEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    Amp,
+    AmpAmp,
+    Pipe,
+    PipePipe,
+    Caret,
+    Tilde,
+    Shl,
+    Shr,
+}
+
+struct Token {
+    kind: TokenKind,
+    text: str,
+    int_val: int,
+    line: int,
+    col: int,
+}
+
+fn json_escape(s: str) -> str {
+    let b = bytes_new();
+    for i in 0..len(s) {
+        let ch = s[i];
+        if ch == '"' { bytes_push(b, '\\'); bytes_push(b, '"'); }
+        else if ch == '\\' { bytes_push(b, '\\'); bytes_push(b, '\\'); }
+        else if ch == '\n' { bytes_push(b, '\\'); bytes_push(b, 'n'); }
+        else if ch == '\r' { bytes_push(b, '\\'); bytes_push(b, 'r'); }
+        else if ch == '\t' { bytes_push(b, '\\'); bytes_push(b, 't'); }
+        else { bytes_push(b, ch); }
+    }
+    return bytes_to_str(b);
+}
+
+fn format_error_json(stage: str, code: str, file: str, line: int, col: int, msg: str) -> str {
+    return "{\"ok\":false,\"stage\":\"" + json_escape(stage) + "\",\"code\":\"" + json_escape(code) + "\",\"file\":\"" + json_escape(file) + "\",\"line\":" + int_to_str(line) + ",\"col\":" + int_to_str(col) + ",\"message\":\"" + json_escape(msg) + "\"}";
+}
+
+fn is_json_diag_mode() -> bool {
+    let raw = args();
+    for i in 1..len(raw) {
+        if raw[i] == "--" { return false; }
+        if raw[i] == "--json-diag" { return true; }
+    }
+    return false;
+}
+
+fn fail_diag(stage: str, code: str, file: str, line: int, col: int, msg: str) {
+    if is_json_diag_mode() {
+        eprintln(format_error_json(stage, code, file, line, col, msg));
+    } else {
+        eprintln("error: " + msg);
+    }
+    exit(1);
+}
+
+fn fail(msg: str) {
+    fail_diag("compile", "E_COMPILE", "", 0, 0, msg);
+}

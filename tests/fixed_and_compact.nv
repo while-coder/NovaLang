@@ -1,0 +1,108 @@
+// Fixed-width integer types + compact-layout & packed structs + zero-header allocation test
+
+struct Point32 {
+    x: i32,
+    y: i32,
+}
+
+struct Pixel {
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+}
+
+struct Padded8 {
+    tag: u8,
+    val: i32,
+}
+
+packed struct Packed7 {
+    tag: u8,
+    val: i32,
+    crc: u16,
+}
+
+struct Mixed8 {
+    flag: bool,
+    code: u8,
+    id: i16,
+    val: i32,
+}
+
+const C_I8: i8 = -128;
+const C_U8: u8 = 255;
+const C_PT_SZ: int = sizeof(Point32);
+
+fn sum_u8(a: u8, b: u8) -> u8 {
+    return a + b;
+}
+
+fn main() -> int {
+    // 1. sizeof / alignof / offsetof
+    println("sizes=" + int_to_str(sizeof(i8)) + "," + int_to_str(sizeof(u8)) + "," + int_to_str(sizeof(i16)) + "," + int_to_str(sizeof(u16)) + "," + int_to_str(sizeof(i32)) + "," + int_to_str(sizeof(u32)) + "," + int_to_str(sizeof(i64)) + "," + int_to_str(sizeof(u64)) + "," + int_to_str(sizeof(bool)));
+    println("Point32: size=" + int_to_str(C_PT_SZ) + " align=" + int_to_str(alignof(Point32)) + " off_y=" + int_to_str(offsetof(Point32, y)));
+    println("Pixel:   size=" + int_to_str(sizeof(Pixel)) + " align=" + int_to_str(alignof(Pixel)) + " off_a=" + int_to_str(offsetof(Pixel, a)));
+    println("Padded8: size=" + int_to_str(sizeof(Padded8)) + " align=" + int_to_str(alignof(Padded8)) + " off_val=" + int_to_str(offsetof(Padded8, val)));
+    println("Packed7: size=" + int_to_str(sizeof(Packed7)) + " align=" + int_to_str(alignof(Packed7)) + " off_val=" + int_to_str(offsetof(Packed7, val)) + " off_crc=" + int_to_str(offsetof(Packed7, crc)));
+    println("Mixed8:  size=" + int_to_str(sizeof(Mixed8)) + " align=" + int_to_str(alignof(Mixed8)) + " off_id=" + int_to_str(offsetof(Mixed8, id)) + " off_val=" + int_to_str(offsetof(Mixed8, val)));
+
+    // 2. Fixed-width wrapping & signed/unsigned arithmetic
+    let a8: i8 = 120;
+    let b8: i8 = 20;
+    let wrap_i8 = a8 + b8; // -116
+    let wrap_u8 = sum_u8(200, 100); // 44
+    let a16: i16 = -30000;
+    let b16: i16 = -10000;
+    let wrap_i16 = a16 + b16; // 25536
+    let u32_hi: u32 = 4000000000;
+    let u32_res = u32_hi / 10; // 400000000
+    println("wrap=" + int_to_str(wrap_i8 as int) + "," + int_to_str(wrap_u8 as int) + "," + int_to_str(wrap_i16 as int) + "," + int_to_str(u32_res as int));
+
+    // 3. True unsigned 64-bit u64 (> 2^63)
+    let big_u64: u64 = 18446744073709551615; // 2^64 - 1
+    let half_u64: u64 = big_u64 / 2;
+    let rem_u64: u64 = big_u64 % 10;
+    let shr_u64: u64 = big_u64 >> 60;
+    let cmp_u64 = big_u64 > 100;
+    if cmp_u64 && !(100 > big_u64) {
+        println("u64=" + uint_to_str(big_u64) + " half=" + uint_to_str(half_u64) + " rem=" + uint_to_str(rem_u64) + " shr=" + uint_to_str(shr_u64));
+    }
+
+    // 4. Compact & packed struct field read/write & compound assign
+    let pt = Point32 { x: -1000, y: 2000 };
+    pt.x += 500;
+    pt.y -= 300;
+    let px = Pixel { r: 255, g: 128, b: 64, a: 250 };
+    px.a += 10; // wraps u8 -> 4!
+    let pk = Packed7 { tag: 0xAB, val: -123456789, crc: 0xBEEF };
+    let mx = Mixed8 { flag: true, code: 77, id: -321, val: 999999 };
+    println("pt=" + int_to_str(pt.x as int) + "," + int_to_str(pt.y as int));
+    println("px=" + int_to_str(px.r as int) + "," + int_to_str(px.g as int) + "," + int_to_str(px.b as int) + "," + int_to_str(px.a as int));
+    println("pk=" + int_to_str(pk.tag as int) + "," + int_to_str(pk.val as int) + "," + int_to_str(pk.crc as int));
+    println("mx=" + int_to_str(mx.flag as int) + "," + int_to_str(mx.code as int) + "," + int_to_str(mx.id as int) + "," + int_to_str(mx.val as int));
+
+    // 5. Verify EXACT zero-header heap allocation bytes!
+    let h0 = heap_bytes();
+    for i in 0..1000 {
+        let p = Point32 { x: i as i32, y: (i * 2) as i32 };
+        let _ = p.x;
+    }
+    let h1 = heap_bytes();
+    for i in 0..1000 {
+        let q = Pixel { r: 1, g: 2, b: 3, a: 4 };
+        let _ = q.a;
+    }
+    let h2 = heap_bytes();
+    for i in 0..1000 {
+        let r = Packed7 { tag: 1, val: 2, crc: 3 };
+        let _ = r.crc;
+    }
+    let h3 = heap_bytes();
+    println("alloc_1000_Point32=" + int_to_str(h1 - h0));
+    println("alloc_1000_Pixel=" + int_to_str(h2 - h1));
+    println("alloc_1000_Packed7=" + int_to_str(h3 - h2));
+    println("consts=" + int_to_str(C_I8 as int) + "," + int_to_str(C_U8 as int));
+
+    return 0;
+}

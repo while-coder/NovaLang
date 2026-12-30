@@ -1,0 +1,90 @@
+enum Color {
+    Red,
+    Green,
+    Blue,
+}
+
+const MAGIC: int = 100 + 23;
+const GREETING: str = "Hello, Nova!";
+
+struct Point {
+    x: int,
+    y: int,
+    label: str,
+}
+
+fn fib(n: int) -> int {
+    if n <= 1 {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn color_name(c: Color) -> str {
+    match c {
+        Color::Red => { return "red"; }
+        Color::Green => { return "green"; }
+        _ => { return "blue"; }
+    }
+}
+
+fn main() -> int {
+    println(GREETING);
+    println("magic=" + int_to_str(MAGIC));
+    println("fib(12)=" + int_to_str(fib(12)));
+
+    let p = Point { x: 10, y: 20, label: "origin" };
+    p.x += 5;
+    p.y -= 3;
+    p.label += "!";
+    println("point=" + int_to_str(p.x) + "," + int_to_str(p.y) + ":" + p.label);
+
+    let arr: [int] = [];
+    for i in 0..6 {
+        if i == 3 {
+            continue;
+        }
+        push(arr, i * i);
+    }
+    let sum = 0;
+    for i in 0..len(arr) {
+        sum += arr[i];
+    }
+    println("arr_sum=" + int_to_str(sum) + " pop=" + int_to_str(pop(arr)));
+
+    // Bitwise & hex & char literals
+    let bits = ((0xFF & 0x0F) << 4) | 0b0101;
+    let shifted = (-16) >> 2;
+    let ch = 'A';
+    println("bits=" + int_to_str(bits) + " shifted=" + int_to_str(shifted) + " ch=" + int_to_str(ch));
+
+    // Short-circuit logic
+    let sc = (1 == 2) && ((1 / 0) == 0);
+    let sc2 = (1 == 1) || ((1 / 0) == 0);
+    if !sc && sc2 {
+        println("short_circuit=ok");
+    }
+
+    // Enums & cast
+    let c = Color::Green;
+    println("color=" + color_name(c) + " ord=" + int_to_str(c as int));
+
+    // Strings & bytes
+    let b = bytes_new();
+    bytes_push(b, 'N');
+    bytes_push(b, 'V');
+    bytes_push(b, '!');
+    bytes_set(b, 2, 'X');
+    let s = bytes_to_str(b);
+    println("bytes=" + s + " slice=" + str_slice(s, 0, 2) + " byte0=" + int_to_str(s[0]));
+    println("parse_int=" + int_to_str(str_to_int("-4567") + 7));
+
+    // Args
+    let a = args();
+    println("argc=" + int_to_str(len(a)));
+    if len(a) > 1 {
+        println("arg1=" + a[1]);
+    }
+
+    return 0;
+}

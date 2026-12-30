@@ -1,0 +1,37 @@
+// Pure test-only module (no main() required!) demonstrating inline tests,
+// assertions, compact structs, and sandboxed verification.
+
+struct Vec2i {
+    x: i32,
+    y: i32,
+}
+
+fn dot(a: Vec2i, b: Vec2i) -> i32 {
+    return a.x * b.x + a.y * b.y;
+}
+
+test "compact struct layout & zero-header alloc" {
+    assert(sizeof(Vec2i) == 8, "Vec2i must be 8 bytes");
+    assert(alignof(Vec2i) == 4);
+    assert(offsetof(Vec2i, y) == 4);
+    let h0 = heap_bytes();
+    let v = Vec2i { x: 3, y: 4 };
+    assert(heap_bytes() - h0 == 8, "single Vec2i must allocate exactly 8 bytes");
+    assert(dot(v, v) == 25);
+}
+
+test "fixed-width overflow semantics" {
+    let a: u8 = 250;
+    let b: u8 = 10;
+    assert(a + b == 4, "u8 wraps mod 256");
+    let c: u64 = 18446744073709551615;
+    assert(c / 2 == 9223372036854775807);
+}
+
+test "deterministic pure computation" {
+    let acc = 0;
+    for i in 1..101 {
+        acc += i;
+    }
+    assert(acc == 5050, "sum 1..100 must be 5050");
+}

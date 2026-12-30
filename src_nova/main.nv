@@ -1,0 +1,222 @@
+import "token.nv";
+import "lexer.nv";
+import "ast.nv";
+import "parser.nv";
+import "checker.nv";
+import "ir.nv";
+import "interp.nv";
+import "x64.nv";
+import "pe64.nv";
+import "elf64.nv";
+import "cgen.nv";
+
+fn print_usage() {
+    eprintln("Nova Compiler (novac self-hosted)");
+    eprintln("Usage:");
+    eprintln("  novac interp <file.nv> [--sandbox] [--fuel N] [--mem-limit B] [--allow-read P] [--allow-write P] [--json-diag] [-- args...]");
+    eprintln("  novac test   <file.nv> [--sandbox] [--fuel N] [--mem-limit B] [--allow-read P] [--allow-write P] [--jit] [--json-diag]");
+    eprintln("  novac jit    <file.nv> [--json-diag] [-- args...]");
+    eprintln("  novac aot    <file.nv> -o <out> [--target windows-x64|linux-x64|freebsd-x64|c] [--json-diag]");
+    eprintln("  novac check  <file.nv> [--json-diag]");
+    eprintln("  novac disasm <file.nv>");
+}
+
+fn compile_to_ir(path: str) -> IrModule {
+    let prog = load_program(path);
+    let info = check(prog);
+    return lower(prog, info);
+}
+
+fn emit_cli_error(json_diag: bool, stage: str, code: str, file: str, line: int, col: int, msg: str) {
+    if json_diag {
+        eprintln(format_error_json(stage, code, file, line, col, msg));
+    } else {
+        eprintln("error [" + code + "]: " + msg);
+    }
+}
+
+fn main() -> int {
+    let raw = args();
+    if len(raw) < 3 {
+        print_usage();
+        return 1;
+    }
+
+    let mode = raw[1];
+    let input = raw[2];
+    let json_diag = false;
+    let use_jit = false;
+    let output = "out.exe";
+    let output_set = false;
+    let target = "windows-x64";
+    let opts = VmOptions {
+        sandbox: false,
+        fuel: 0,
+        mem_limit: 0,
+        allow_read: [],
+        allow_write: [],
+    };
+    let prog_args: [str] = [input];
+
+    let i = 3;
+    let after_dash = false;
+    while i < len(raw) {
+        let a = raw[i];
+        if after_dash {
+            push(prog_args, a);
+            i += 1;
+            continue;
+        }
+        if a == "--" { after_dash = true; i += 1; continue; }
+        if a == "--json-diag" { json_diag = true; i += 1; continue; }
+        if a == "--sandbox" { opts.sandbox = true; i += 1; continue; }
+        if a == "--jit" { use_jit = true; i += 1; continue; }
+        if a == "--fuel" && i + 1 < len(raw) { opts.fuel = str_to_int(raw[i + 1]); i += 2; continue; }
+        if a == "--mem-limit" && i + 1 < len(raw) { opts.mem_limit = str_to_int(raw[i + 1]); i += 2; continue; }
+        if a == "--allow-read" && i + 1 < len(raw) { push(opts.allow_read, raw[i + 1]); i += 2; continue; }
+        if a == "--allow-write" && i + 1 < len(raw) { push(opts.allow_write, raw[i + 1]); i += 2; continue; }
+        if a == "--target" && i + 1 < len(raw) { target = raw[i + 1]; i += 2; continue; }
+        if a == "-o" && i + 1 < len(raw) { output = raw[i + 1]; output_set = true; i += 2; continue; }
+        push(prog_args, a);
+        i += 1;
+    }
+
+    if mode == "check" {
+        compile_to_ir(input);
+        if json_diag {
+            println("{\"ok\":true,\"stage\":\"check\",\"file\":\"" + json_escape(input) + "\"}");
+        } else {
+            println("OK: " + input);
+        }
+        return 0;
+    }
+    if mode == "disasm" {
+        let m = compile_to_ir(input);
+        disassemble(m);
+        return 0;
+    }
+    if mode == "interp" {
+        let m = compile_to_ir(input);
+        if m.main_func_id < 0 {
+            emit_cli_error(json_diag, "type", "E_NO_MAIN", input, 0, 0, "program has no 'main' function");
+            return 1;
+        }
+        set_args(prog_args);
+        let res = interp_run(m, opts);
+        if !res.ok {
+            emit_cli_error(json_diag, "runtime", res.error_code, input, 0, 0, res.error_msg);
+            return 2;
+        }
+        return res.exit_code;
+    }
+    if mode == "test" {
+        let m = compile_to_ir(input);
+        set_args(prog_args);
+        let passed = 0;
+        let failed = 0;
+        let json_items: [str] = [];
+        for ti in 0..len(m.tests) {
+            let t = m.tests[ti];
+            if use_jit && !opts.sandbox && opts.fuel <= 0 && opts.mem_limit <= 0 {
+                jit_run_func(m, t.func_id);
+                passed += 1;
+                if json_diag {
+                    push(json_items, "{\"name\":\"" + json_escape(t.name) + "\",\"ok\":true,\"code\":\"\",\"message\":\"\"}");
+                } else {
+                    println("  PASS " + t.name);
+                }
+            } else {
+                let res = interp_run_func(m, t.func_id, opts);
+                if res.ok {
+                    passed += 1;
+                    if json_diag {
+                        push(json_items, "{\"name\":\"" + json_escape(t.name) + "\",\"ok\":true,\"code\":\"\",\"message\":\"\",\"steps\":" + int_to_str(res.steps) + ",\"mem_bytes\":" + int_to_str(res.mem_used) + "}");
+                    } else {
+                        println("  PASS " + t.name + " (" + int_to_str(res.steps) + " steps, " + int_to_str(res.mem_used) + " B)");
+                    }
+                } else {
+                    failed += 1;
+                    if json_diag {
+                        push(json_items, "{\"name\":\"" + json_escape(t.name) + "\",\"ok\":false,\"code\":\"" + json_escape(res.error_code) + "\",\"message\":\"" + json_escape(res.error_msg) + "\",\"steps\":" + int_to_str(res.steps) + ",\"mem_bytes\":" + int_to_str(res.mem_used) + "}");
+                    } else {
+                        println("  FAIL " + t.name + " [" + res.error_code + "]: " + res.error_msg);
+                    }
+                }
+            }
+        }
+        if json_diag {
+            let ok_str = "false";
+            if failed == 0 { ok_str = "true"; }
+            let joined = "";
+            for ji in 0..len(json_items) {
+                if ji > 0 { joined += ","; }
+                joined += json_items[ji];
+            }
+            println("{\"ok\":" + ok_str + ",\"passed\":" + int_to_str(passed) + ",\"failed\":" + int_to_str(failed) + ",\"total\":" + int_to_str(len(m.tests)) + ",\"tests\":[" + joined + "]}");
+        } else {
+            println("Tests: " + int_to_str(passed) + " passed, " + int_to_str(failed) + " failed, " + int_to_str(len(m.tests)) + " total");
+        }
+        if failed == 0 { return 0; }
+        return 1;
+    }
+    if mode == "jit" {
+        let m = compile_to_ir(input);
+        if m.main_func_id < 0 {
+            emit_cli_error(json_diag, "type", "E_NO_MAIN", input, 0, 0, "program has no 'main' function");
+            return 1;
+        }
+        set_args(prog_args);
+        return jit_run(m);
+    }
+    if mode == "aot" || mode == "build" {
+        let m = compile_to_ir(input);
+        if m.main_func_id < 0 {
+            emit_cli_error(json_diag, "type", "E_NO_MAIN", input, 0, 0, "program has no 'main' function");
+            return 1;
+        }
+        if target == "c" || target == "c99" {
+            if !output_set { output = "out.c"; }
+            let c_src = emit_c99(m);
+            if !write_file(output, c_src) {
+                emit_cli_error(json_diag, "io", "E_IO", output, 0, 0, "failed to write '" + output + "'");
+                return 1;
+            }
+            if json_diag {
+                println("{\"ok\":true,\"stage\":\"aot\",\"target\":\"c\",\"output\":\"" + json_escape(output) + "\",\"bytes\":" + int_to_str(len(c_src)) + "}");
+            }
+            return 0;
+        }
+        let bin = bytes_new();
+        let norm_target = target;
+        if target == "windows-x64" || target == "win64" || target == "pe64" {
+            norm_target = "windows-x64";
+            if !output_set { output = "out.exe"; }
+            bin = emit_pe64(m);
+        } else if target == "linux-x64" || target == "elf64" {
+            norm_target = "linux-x64";
+            if !output_set { output = "out"; }
+            bin = emit_elf64(m, false);
+        } else if target == "freebsd-x64" {
+            norm_target = "freebsd-x64";
+            if !output_set { output = "out"; }
+            bin = emit_elf64(m, true);
+        } else {
+            emit_cli_error(json_diag, "cli", "E_TARGET", "", 0, 0, "unknown target '" + target + "' (expected: windows-x64, linux-x64, freebsd-x64, c)");
+            return 1;
+        }
+        if !write_bytes(output, bin) {
+            emit_cli_error(json_diag, "io", "E_IO", output, 0, 0, "failed to write '" + output + "'");
+            return 1;
+        }
+        if json_diag {
+            println("{\"ok\":true,\"stage\":\"aot\",\"target\":\"" + norm_target + "\",\"output\":\"" + json_escape(output) + "\",\"bytes\":" + int_to_str(bytes_len(bin)) + "}");
+        }
+        return 0;
+    }
+
+    emit_cli_error(json_diag, "cli", "E_CLI", "", 0, 0, "unknown mode '" + mode + "'");
+    if !json_diag {
+        print_usage();
+    }
+    return 1;
+}

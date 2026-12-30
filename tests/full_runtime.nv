@@ -1,0 +1,127 @@
+import "helper_mod.nv";
+
+fn main() -> int {
+    // 1. Mutual recursion from imported file
+    if is_even(14) && !is_even(13) && is_odd(13) {
+        println("mutual_rec=ok");
+    }
+
+    // 2. Large Vec growth (exercises HeapAlloc + multiple HeapReAlloc)
+    let big: [int] = [];
+    for i in 0..300 {
+        push(big, i * 3 + 1);
+    }
+    big[150] += 1000;
+    big[150] -= 500;
+    let total = 0;
+    for i in 0..len(big) {
+        total += big[i];
+    }
+    println("big_vec=" + int_to_str(len(big)) + ":" + int_to_str(total));
+
+    // 3. Large Bytes growth + bytes_append + indexing
+    let b1 = bytes_new();
+    let b2 = bytes_new();
+    for i in 0..100 {
+        bytes_push(b1, 65 + (i % 26));
+    }
+    for i in 0..50 {
+        bytes_push(b2, 48 + (i % 10));
+    }
+    bytes_append(b1, b2);
+    b1[0] = 'Z';
+    let bsum = 0;
+    for i in 0..bytes_len(b1) {
+        bsum += b1[i];
+    }
+    println("bytes_grow=" + int_to_str(len(b1)) + ":" + int_to_str(bsum) + ":" + str_slice(bytes_to_str(b1), 0, 5));
+
+    // 4. int_to_str edge cases (0, negative, i64::MAX, i64::MIN)
+    let imax = 9223372036854775807;
+    let imin = -9223372036854775807 - 1;
+    println("zero=" + int_to_str(0));
+    println("imax=" + int_to_str(imax));
+    println("imin=" + int_to_str(imin));
+    println("s2i=" + int_to_str(str_to_int("  +98765abc")) + "," + int_to_str(str_to_int("-42")));
+
+    // 5. String ops, str_from_byte, empty string, clamping, match on str
+    let e = "";
+    let cat = e + str_from_byte('H') + str_from_byte('i') + e;
+    println("cat=" + cat + " len=" + int_to_str(len(cat)) + " clamp=" + str_slice(cat, -5, 99));
+    match cat {
+        "No" => { println("match_str=bad"); }
+        "Hi" => { println("match_str=ok"); }
+        _ => { println("match_str=wild"); }
+    }
+
+    // 6. Structs with array fields + nested break/continue
+    let node = Node { val: 7, name: "root", children: [10, 20, 30] };
+    push(node.children, 40);
+    let nsum = 0;
+    let k = 0;
+    while k < 10 {
+        k += 1;
+        if k == 2 { continue; }
+        if k == 6 { break; }
+        nsum += k;
+    }
+    println("node=" + node.name + ":" + int_to_str(len(node.children)) + ":" + int_to_str(nsum));
+
+    // 7. File I/O (write_file, file_exists, read_file, write_bytes)
+    let tmp_txt = "build/test_io.txt";
+    let ok1 = write_file(tmp_txt, "Nova I/O 123\nLine 2");
+    let ex1 = file_exists(tmp_txt);
+    let ex2 = file_exists("build/definitely_nonexistent_xyz.txt");
+    let rd = read_file(tmp_txt);
+    if ok1 && ex1 && !ex2 && rd == "Nova I/O 123\nLine 2" {
+        println("file_io=ok");
+    }
+
+    let bin = bytes_new();
+    bytes_push(bin, 0x4E);
+    bytes_push(bin, 0x56);
+    bytes_push(bin, 0x0A);
+    let ok2 = write_bytes("build/test_io.bin", bin);
+    let rd_bin = read_file("build/test_io.bin");
+    if ok2 && len(rd_bin) == 3 && rd_bin[0] == 0x4E && rd_bin[1] == 0x56 {
+        println("bytes_io=ok");
+    }
+
+    // 8. print / print_int / println_int / clock_ms / set_args
+    print("inline:");
+    print_int(42);
+    print(":");
+    println_int(-99);
+    let t0 = clock_ms();
+    if t0 > 0 {
+        println("clock=ok");
+    }
+    set_args(["custom0", "custom1"]);
+    let ca = args();
+    println("set_args=" + int_to_str(len(ca)) + ":" + ca[0] + ":" + ca[1]);
+
+    // 9. Live x86-64 JIT execution FROM WITHIN Nova (interp, JIT, and AOT!)
+    // Emit x86-64 function:
+    //   sub rsp, 0x28          ; 48 83 EC 28
+    //   mov ecx, 777           ; B9 09 03 00 00
+    //   call qword ptr [r15 + 40] ; 41 FF 97 28 00 00 00 (RT_PRINTLN_INT = 5 -> 5*8 = 40)
+    //   mov eax, 1337          ; B8 39 05 00 00
+    //   add rsp, 0x28          ; 48 83 C4 28
+    //   ret                    ; C3
+    let jcode = bytes_new();
+    let raw = [
+        0x48, 0x83, 0xEC, 0x28,
+        0xB9, 0x09, 0x03, 0x00, 0x00,
+        0x41, 0xFF, 0x97, 0x28, 0x00, 0x00, 0x00,
+        0xB8, 0x39, 0x05, 0x00, 0x00,
+        0x48, 0x83, 0xC4, 0x28,
+        0xC3
+    ];
+    for i in 0..len(raw) {
+        bytes_push(jcode, raw[i]);
+    }
+    let jret = jit_exec(jcode, 0);
+    println("jit_ret=" + int_to_str(jret));
+
+    return 0;
+}

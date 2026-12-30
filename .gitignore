@@ -1,0 +1,7 @@
+/build/
+/target/
+*.pdb
+*.obj
+# Keep only the verified bootstrap seed binary; ignore other generated executables
+*.exe
+!bootstrap/nova.exe
