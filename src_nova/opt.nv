@@ -1,0 +1,256 @@
+// Track 4 IR Optimizer: Constant Folding, Algebraic Simplification,
+// Jump Threading, Redundant Stack Elimination, and Unreachable DCE.
+
+import "ir.nv";
+
+fn opt_is_pure_push(c: OpCode) -> bool {
+    return c == OpCode::PushInt || c == OpCode::PushStr || c == OpCode::LoadLocal;
+}
+
+fn opt_fold_unary(c: OpCode, arg0: int, a: int) -> int {
+    if c == OpCode::Neg { return 0 - a; }
+    if c == OpCode::BitNot { return ~a; }
+    if c == OpCode::LogNot {
+        if a == 0 { return 1; }
+        return 0;
+    }
+    if c == OpCode::Narrow {
+        if arg0 == 0 { return (a as i8) as int; }
+        if arg0 == 1 { return (a as u8) as int; }
+        if arg0 == 2 { return (a as i16) as int; }
+        if arg0 == 3 { return (a as u16) as int; }
+        if arg0 == 4 { return (a as i32) as int; }
+        if arg0 == 5 { return (a as u32) as int; }
+    }
+    return a;
+}
+
+fn opt_is_foldable_unary(c: OpCode) -> bool {
+    return c == OpCode::Neg || c == OpCode::BitNot || c == OpCode::LogNot || c == OpCode::Narrow;
+}
+
+fn opt_can_fold_bin(c: OpCode, a: int, b: int) -> bool {
+    if c == OpCode::Add || c == OpCode::Sub || c == OpCode::Mul || c == OpCode::BitAnd || c == OpCode::BitOr || c == OpCode::BitXor || c == OpCode::Shl || c == OpCode::Shr || c == OpCode::UShr {
+        return true;
+    }
+    if c == OpCode::CmpEq || c == OpCode::CmpNe || c == OpCode::CmpLt || c == OpCode::CmpLe || c == OpCode::CmpGt || c == OpCode::CmpGe {
+        return true;
+    }
+    if c == OpCode::UCmpLt || c == OpCode::UCmpLe || c == OpCode::UCmpGt || c == OpCode::UCmpGe {
+        return true;
+    }
+    if c == OpCode::Div || c == OpCode::Mod {
+        let imin = -9223372036854775807 - 1;
+        if b == 0 { return false; }
+        if a == imin && b == -1 { return false; }
+        return true;
+    }
+    if c == OpCode::UDiv || c == OpCode::UMod {
+        return b != 0;
+    }
+    return false;
+}
+
+fn opt_fold_bin(c: OpCode, a: int, b: int) -> int {
+    if c == OpCode::Add { return a + b; }
+    if c == OpCode::Sub { return a - b; }
+    if c == OpCode::Mul { return a * b; }
+    if c == OpCode::Div { return a / b; }
+    if c == OpCode::Mod { return a % b; }
+    if c == OpCode::UDiv { return ((a as u64) / (b as u64)) as int; }
+    if c == OpCode::UMod { return ((a as u64) % (b as u64)) as int; }
+    if c == OpCode::BitAnd { return a & b; }
+    if c == OpCode::BitOr { return a | b; }
+    if c == OpCode::BitXor { return a ^ b; }
+    if c == OpCode::Shl { return a << (b & 63); }
+    if c == OpCode::Shr { return a >> (b & 63); }
+    if c == OpCode::UShr { return ((a as u64) >> ((b & 63) as u64)) as int; }
+    if c == OpCode::CmpEq { if a == b { return 1; } return 0; }
+    if c == OpCode::CmpNe { if a != b { return 1; } return 0; }
+    if c == OpCode::CmpLt { if a < b { return 1; } return 0; }
+    if c == OpCode::CmpLe { if a <= b { return 1; } return 0; }
+    if c == OpCode::CmpGt { if a > b { return 1; } return 0; }
+    if c == OpCode::CmpGe { if a >= b { return 1; } return 0; }
+    if c == OpCode::UCmpLt { if (a as u64) < (b as u64) { return 1; } return 0; }
+    if c == OpCode::UCmpLe { if (a as u64) <= (b as u64) { return 1; } return 0; }
+    if c == OpCode::UCmpGt { if (a as u64) > (b as u64) { return 1; } return 0; }
+    if c == OpCode::UCmpGe { if (a as u64) >= (b as u64) { return 1; } return 0; }
+    return 0;
+}
+
+fn opt_is_identity(v: int, c: OpCode) -> bool {
+    if v == 0 {
+        return c == OpCode::Add || c == OpCode::Sub || c == OpCode::BitOr || c == OpCode::BitXor || c == OpCode::Shl || c == OpCode::Shr || c == OpCode::UShr;
+    }
+    if v == 1 {
+        return c == OpCode::Mul || c == OpCode::Div || c == OpCode::UDiv;
+    }
+    return false;
+}
+
+struct OptPassRes {
+    ops: [Op],
+    changed: bool,
+}
+
+fn optimize_func_pass(ops: [Op]) -> OptPassRes {
+    let n = len(ops);
+    let is_target: [int] = [];
+    let ip_map: [int] = [];
+    for i in 0..(n + 1) {
+        push(is_target, 0);
+        push(ip_map, -1);
+    }
+    for i in 0..n {
+        let op = ops[i];
+        if op.code == OpCode::Jump || op.code == OpCode::JumpIfFalse || op.code == OpCode::JumpIfTrue {
+            if op.arg0 >= 0 && op.arg0 <= n {
+                is_target[op.arg0] = 1;
+            }
+        }
+    }
+
+    let out: [Op] = [];
+    let changed = false;
+    let i = 0;
+    while i < n {
+        ip_map[i] = len(out);
+        let op0 = ops[i];
+
+        // 1. Constant binary fold: PushInt(a), PushInt(b), BinOp
+        if op0.code == OpCode::PushInt && i + 2 < n && is_target[i + 1] == 0 && is_target[i + 2] == 0 {
+            let op1 = ops[i + 1];
+            let op2 = ops[i + 2];
+            if op1.code == OpCode::PushInt && opt_can_fold_bin(op2.code, op0.arg0, op1.arg0) {
+                let res = opt_fold_bin(op2.code, op0.arg0, op1.arg0);
+                push(out, Op { code: OpCode::PushInt, arg0: res, arg1: 0 });
+                changed = true;
+                i += 3;
+                continue;
+            }
+        }
+
+        // 2. Constant unary fold: PushInt(a), UnaryOp
+        if op0.code == OpCode::PushInt && i + 1 < n && is_target[i + 1] == 0 {
+            let op1 = ops[i + 1];
+            if opt_is_foldable_unary(op1.code) {
+                let res = opt_fold_unary(op1.code, op1.arg0, op0.arg0);
+                push(out, Op { code: OpCode::PushInt, arg0: res, arg1: 0 });
+                changed = true;
+                i += 2;
+                continue;
+            }
+            // 3. Constant branch fold: PushInt(a), JumpIfFalse / JumpIfTrue
+            if op1.code == OpCode::JumpIfFalse {
+                changed = true;
+                if op0.arg0 == 0 {
+                    push(out, Op { code: OpCode::Jump, arg0: op1.arg0, arg1: 0 });
+                    i += 2;
+                    while i < n && is_target[i] == 0 { i += 1; }
+                } else {
+                    i += 2;
+                }
+                continue;
+            }
+            if op1.code == OpCode::JumpIfTrue {
+                changed = true;
+                if op0.arg0 != 0 {
+                    push(out, Op { code: OpCode::Jump, arg0: op1.arg0, arg1: 0 });
+                    i += 2;
+                    while i < n && is_target[i] == 0 { i += 1; }
+                } else {
+                    i += 2;
+                }
+                continue;
+            }
+            // 4. Algebraic identity: PushInt(0)+Add/Sub/... or PushInt(1)+Mul/Div
+            if opt_is_identity(op0.arg0, op1.code) {
+                changed = true;
+                i += 2;
+                continue;
+            }
+        }
+
+        // 5. Pure push immediately discarded by Pop
+        if opt_is_pure_push(op0.code) && i + 1 < n && is_target[i + 1] == 0 && ops[i + 1].code == OpCode::Pop {
+            changed = true;
+            i += 2;
+            continue;
+        }
+
+        // 6. Redundant Jump to next instruction
+        if op0.code == OpCode::Jump && op0.arg0 == i + 1 {
+            changed = true;
+            i += 1;
+            continue;
+        }
+
+        push(out, op0);
+        i += 1;
+
+        // 7. Unreachable dead code after unconditional Jump / Ret
+        if op0.code == OpCode::Jump || op0.code == OpCode::Ret {
+            let skipped = 0;
+            while i < n && is_target[i] == 0 {
+                i += 1;
+                skipped += 1;
+            }
+            if skipped > 0 {
+                changed = true;
+            }
+        }
+    }
+    ip_map[n] = len(out);
+
+    // 1. Remap all jump targets from old IP to new IP
+    let out_len = len(out);
+    for p in 0..out_len {
+        let c = out[p].code;
+        if c == OpCode::Jump || c == OpCode::JumpIfFalse || c == OpCode::JumpIfTrue {
+            out[p].arg0 = ip_map[out[p].arg0];
+        }
+    }
+    // 2. Thread Jump -> Jump purely in new IP coordinates
+    for p in 0..out_len {
+        let c = out[p].code;
+        if c == OpCode::Jump || c == OpCode::JumpIfFalse || c == OpCode::JumpIfTrue {
+            let tgt = out[p].arg0;
+            let hops = 0;
+            while hops < 8 && tgt >= 0 && tgt < out_len && out[tgt].code == OpCode::Jump && out[tgt].arg0 != tgt {
+                let next_t = out[tgt].arg0;
+                if next_t == tgt { break; }
+                tgt = next_t;
+                hops += 1;
+                changed = true;
+            }
+            out[p].arg0 = tgt;
+        }
+    }
+
+    return OptPassRes { ops: out, changed: changed };
+}
+
+fn optimize_ir(m: IrModule) -> IrModule {
+    let new_funcs: [IrFunc] = [];
+    for fi in 0..len(m.funcs) {
+        let f = m.funcs[fi];
+        let cur_ops = f.ops;
+        for iter in 0..4 {
+            let res = optimize_func_pass(cur_ops);
+            cur_ops = res.ops;
+            if !res.changed { break; }
+        }
+        push(new_funcs, IrFunc {
+            name: f.name,
+            param_count: f.param_count,
+            local_count: f.local_count,
+            ops: cur_ops,
+        });
+    }
+    return IrModule {
+        strings: m.strings,
+        funcs: new_funcs,
+        tests: m.tests,
+        main_func_id: m.main_func_id,
+    };
+}

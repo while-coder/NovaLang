@@ -4,27 +4,33 @@ import "ast.nv";
 import "parser.nv";
 import "checker.nv";
 import "ir.nv";
+import "opt.nv";
 import "interp.nv";
 import "x64.nv";
 import "pe64.nv";
 import "elf64.nv";
 import "cgen.nv";
+import "llvm.nv";
 
 fn print_usage() {
     eprintln("Nova Compiler (novac self-hosted)");
     eprintln("Usage:");
     eprintln("  novac interp <file.nv> [--sandbox] [--fuel N] [--mem-limit B] [--allow-read P] [--allow-write P] [--json-diag] [-- args...]");
-    eprintln("  novac test   <file.nv> [--sandbox] [--fuel N] [--mem-limit B] [--allow-read P] [--allow-write P] [--jit] [--json-diag]");
-    eprintln("  novac jit    <file.nv> [--json-diag] [-- args...]");
-    eprintln("  novac aot    <file.nv> -o <out> [--target windows-x64|linux-x64|freebsd-x64|c] [--json-diag]");
+    eprintln("  novac test   <file.nv> [--sandbox] [--fuel N] [--mem-limit B] [--allow-read P] [--allow-write P] [--jit] [--no-opt] [--json-diag]");
+    eprintln("  novac jit    <file.nv> [--no-opt] [--json-diag] [-- args...]");
+    eprintln("  novac aot    <file.nv> -o <out> [--target windows-x64|linux-x64|freebsd-x64|c|llvm] [--no-opt] [--json-diag]");
     eprintln("  novac check  <file.nv> [--json-diag]");
-    eprintln("  novac disasm <file.nv>");
+    eprintln("  novac disasm <file.nv> [--no-opt]");
 }
 
-fn compile_to_ir(path: str) -> IrModule {
+fn compile_to_ir(path: str, opt_enable: bool) -> IrModule {
     let prog = load_program(path);
     let info = check(prog);
-    return lower(prog, info);
+    let m = lower(prog, info);
+    if opt_enable {
+        m = optimize_ir(m);
+    }
+    return m;
 }
 
 fn emit_cli_error(json_diag: bool, stage: str, code: str, file: str, line: int, col: int, msg: str) {
@@ -46,6 +52,7 @@ fn main() -> int {
     let input = raw[2];
     let json_diag = false;
     let use_jit = false;
+    let opt_enable = true;
     let output = "out.exe";
     let output_set = false;
     let target = "windows-x64";
@@ -71,6 +78,7 @@ fn main() -> int {
         if a == "--json-diag" { json_diag = true; i += 1; continue; }
         if a == "--sandbox" { opts.sandbox = true; i += 1; continue; }
         if a == "--jit" { use_jit = true; i += 1; continue; }
+        if a == "--no-opt" { opt_enable = false; i += 1; continue; }
         if a == "--fuel" && i + 1 < len(raw) { opts.fuel = str_to_int(raw[i + 1]); i += 2; continue; }
         if a == "--mem-limit" && i + 1 < len(raw) { opts.mem_limit = str_to_int(raw[i + 1]); i += 2; continue; }
         if a == "--allow-read" && i + 1 < len(raw) { push(opts.allow_read, raw[i + 1]); i += 2; continue; }
@@ -82,7 +90,7 @@ fn main() -> int {
     }
 
     if mode == "check" {
-        compile_to_ir(input);
+        compile_to_ir(input, false);
         if json_diag {
             println("{\"ok\":true,\"stage\":\"check\",\"file\":\"" + json_escape(input) + "\"}");
         } else {
@@ -91,12 +99,12 @@ fn main() -> int {
         return 0;
     }
     if mode == "disasm" {
-        let m = compile_to_ir(input);
+        let m = compile_to_ir(input, opt_enable);
         disassemble(m);
         return 0;
     }
     if mode == "interp" {
-        let m = compile_to_ir(input);
+        let m = compile_to_ir(input, false);
         if m.main_func_id < 0 {
             emit_cli_error(json_diag, "type", "E_NO_MAIN", input, 0, 0, "program has no 'main' function");
             return 1;
@@ -110,15 +118,16 @@ fn main() -> int {
         return res.exit_code;
     }
     if mode == "test" {
-        let m = compile_to_ir(input);
+        let run_native_jit = use_jit && !opts.sandbox && opts.fuel <= 0 && opts.mem_limit <= 0;
+        let m = compile_to_ir(input, run_native_jit && opt_enable);
         set_args(prog_args);
         let passed = 0;
         let failed = 0;
         let json_items: [str] = [];
         for ti in 0..len(m.tests) {
             let t = m.tests[ti];
-            if use_jit && !opts.sandbox && opts.fuel <= 0 && opts.mem_limit <= 0 {
-                jit_run_func(m, t.func_id);
+            if run_native_jit {
+                jit_run_func_opts(m, t.func_id, opt_enable);
                 passed += 1;
                 if json_diag {
                     push(json_items, "{\"name\":\"" + json_escape(t.name) + "\",\"ok\":true,\"code\":\"\",\"message\":\"\"}");
@@ -160,16 +169,16 @@ fn main() -> int {
         return 1;
     }
     if mode == "jit" {
-        let m = compile_to_ir(input);
+        let m = compile_to_ir(input, opt_enable);
         if m.main_func_id < 0 {
             emit_cli_error(json_diag, "type", "E_NO_MAIN", input, 0, 0, "program has no 'main' function");
             return 1;
         }
         set_args(prog_args);
-        return jit_run(m);
+        return jit_run_opts(m, opt_enable);
     }
     if mode == "aot" || mode == "build" {
-        let m = compile_to_ir(input);
+        let m = compile_to_ir(input, opt_enable);
         if m.main_func_id < 0 {
             emit_cli_error(json_diag, "type", "E_NO_MAIN", input, 0, 0, "program has no 'main' function");
             return 1;
@@ -186,22 +195,34 @@ fn main() -> int {
             }
             return 0;
         }
+        if target == "llvm" || target == "ll" {
+            if !output_set { output = "out.ll"; }
+            let ll_src = emit_llvm_ir(m);
+            if !write_file(output, ll_src) {
+                emit_cli_error(json_diag, "io", "E_IO", output, 0, 0, "failed to write '" + output + "'");
+                return 1;
+            }
+            if json_diag {
+                println("{\"ok\":true,\"stage\":\"aot\",\"target\":\"llvm\",\"output\":\"" + json_escape(output) + "\",\"bytes\":" + int_to_str(len(ll_src)) + "}");
+            }
+            return 0;
+        }
         let bin = bytes_new();
         let norm_target = target;
         if target == "windows-x64" || target == "win64" || target == "pe64" {
             norm_target = "windows-x64";
             if !output_set { output = "out.exe"; }
-            bin = emit_pe64(m);
+            bin = emit_pe64_opts(m, opt_enable);
         } else if target == "linux-x64" || target == "elf64" {
             norm_target = "linux-x64";
             if !output_set { output = "out"; }
-            bin = emit_elf64(m, false);
+            bin = emit_elf64_opts(m, false, opt_enable);
         } else if target == "freebsd-x64" {
             norm_target = "freebsd-x64";
             if !output_set { output = "out"; }
-            bin = emit_elf64(m, true);
+            bin = emit_elf64_opts(m, true, opt_enable);
         } else {
-            emit_cli_error(json_diag, "cli", "E_TARGET", "", 0, 0, "unknown target '" + target + "' (expected: windows-x64, linux-x64, freebsd-x64, c)");
+            emit_cli_error(json_diag, "cli", "E_TARGET", "", 0, 0, "unknown target '" + target + "' (expected: windows-x64, linux-x64, freebsd-x64, c, llvm)");
             return 1;
         }
         if !write_bytes(output, bin) {

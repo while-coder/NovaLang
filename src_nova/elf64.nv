@@ -836,7 +836,11 @@ fn emit_phdr(hdr: bytes, off: int, flags: int, file_off: int, vaddr: int, size: 
 }
 
 fn emit_elf64(m: IrModule, is_freebsd: bool) -> bytes {
-    let compiled = compile_ir_abi(m, true);
+    return emit_elf64_opts(m, is_freebsd, true);
+}
+
+fn emit_elf64_opts(m: IrModule, is_freebsd: bool, opt_enable: bool) -> bytes {
+    let compiled = compile_ir_opts(m, true, opt_enable);
     let r = new_elf_emitter(is_freebsd);
     elf_emit_start(r);
     elf_emit_rt_init(r);

@@ -96,11 +96,223 @@ struct StringPool {
     offsets: [int],
 }
 
+// Callee-saved register pool (valid on BOTH Windows x64 and System V AMD64):
+//   0 = rbx (hi=0, lo=3)
+//   1 = r12 (hi=1, lo=4)
+//   2 = r13 (hi=1, lo=5)
+//   3 = r14 (hi=1, lo=6)
+fn reg_hi(r: int) -> int {
+    if r == 0 { return 0; }
+    return 1;
+}
+
+fn reg_lo(r: int) -> int {
+    return r + 3;
+}
+
+fn emit_push_reg(b: bytes, r: int) {
+    if r == 0 { e1(b, 0x53); }
+    else { e2(b, 0x41, 0x50 + reg_lo(r)); }
+}
+
+fn emit_pop_reg(b: bytes, r: int) {
+    if r == 0 { e1(b, 0x5B); }
+    else { e2(b, 0x41, 0x58 + reg_lo(r)); }
+}
+
+fn emit_xor_reg(b: bytes, r: int) {
+    if r == 0 { e2(b, 0x31, 0xDB); }
+    else if r == 1 { e3(b, 0x45, 0x31, 0xE4); }
+    else if r == 2 { e3(b, 0x45, 0x31, 0xED); }
+    else { e3(b, 0x45, 0x31, 0xF6); }
+}
+
+fn emit_mov_rax_imm(b: bytes, v: int) {
+    if v == 0 {
+        e2(b, 0x31, 0xC0);
+    } else if v > 0 && v <= I32_MAX {
+        e1(b, 0xB8);
+        emit_i32(b, v);
+    } else if v >= I32_MIN && v < 0 {
+        e3(b, 0x48, 0xC7, 0xC0);
+        emit_i32(b, v);
+    } else {
+        e2(b, 0x48, 0xB8);
+        emit_i64(b, v);
+    }
+}
+
+fn emit_mov_reg_imm(b: bytes, r: int, v: int) {
+    if v == 0 {
+        emit_xor_reg(b, r);
+    } else if v >= I32_MIN && v <= I32_MAX {
+        e3(b, 0x48 | reg_hi(r), 0xC7, 0xC0 + reg_lo(r));
+        emit_i32(b, v);
+    } else {
+        e2(b, 0x48 | reg_hi(r), 0xB8 + reg_lo(r));
+        emit_i64(b, v);
+    }
+}
+
+// Emit binary reg-reg op: opcode (0x89=mov, 0x01=add, 0x29=sub, 0x39=cmp) dst, src
+fn emit_rr(b: bytes, opcode: int, dst: int, src: int) {
+    let rex = 0x48 | (reg_hi(src) * 4) | reg_hi(dst);
+    let modrm = 0xC0 | (reg_lo(src) * 8) | reg_lo(dst);
+    e3(b, rex, opcode, modrm);
+}
+
+fn emit_mov_rax_reg(b: bytes, r: int) {
+    e3(b, 0x48 | (reg_hi(r) * 4), 0x89, 0xC0 | (reg_lo(r) * 8));
+}
+
+fn emit_mov_reg_rax(b: bytes, r: int) {
+    e3(b, 0x48 | reg_hi(r), 0x89, 0xC0 | reg_lo(r));
+}
+
+fn emit_mov_reg_rbp_disp(b: bytes, r: int, disp: int) {
+    e3(b, 0x48 | (reg_hi(r) * 4), 0x8B, 0x85 | (reg_lo(r) * 8));
+    emit_i32(b, disp);
+}
+
+fn emit_alu_reg_imm32(b: bytes, ext: int, r: int, v: int) {
+    // ext: 0=add, 5=sub, 7=cmp
+    e3(b, 0x48 | reg_hi(r), 0x81, 0xC0 | (ext * 8) | reg_lo(r));
+    emit_i32(b, v);
+}
+
+fn emit_test_reg(b: bytes, r: int) {
+    let hi = reg_hi(r);
+    let lo = reg_lo(r);
+    e3(b, 0x48 | (hi * 4) | hi, 0x85, 0xC0 | (lo * 8) | lo);
+}
+
+fn emit_rax_alu_reg(b: bytes, opcode: int, r: int) {
+    // opcode: 0x01=add rax,r | 0x29=sub rax,r | 0x39=cmp rax,r
+    e3(b, 0x48 | (reg_hi(r) * 4), opcode, 0xC0 | (reg_lo(r) * 8));
+}
+
+fn emit_imul_rax_reg(b: bytes, r: int) {
+    e4(b, 0x48 | reg_hi(r), 0x0F, 0xAF, 0xC0 | reg_lo(r));
+}
+
+fn emit_load_local_to_rax(b: bytes, slot: int, slot_reg: [int], slot_disp: [int]) {
+    let r = slot_reg[slot];
+    if r >= 0 {
+        emit_mov_rax_reg(b, r);
+    } else {
+        e3(b, 0x48, 0x8B, 0x85);
+        emit_i32(b, slot_disp[slot]);
+    }
+}
+
+fn emit_store_rax_to_local(b: bytes, slot: int, slot_reg: [int], slot_disp: [int]) {
+    let r = slot_reg[slot];
+    if r >= 0 {
+        emit_mov_reg_rax(b, r);
+    } else {
+        e3(b, 0x48, 0x89, 0x85);
+        emit_i32(b, slot_disp[slot]);
+    }
+}
+
+fn emit_push_local(b: bytes, slot: int, slot_reg: [int], slot_disp: [int]) {
+    let r = slot_reg[slot];
+    if r >= 0 {
+        emit_push_reg(b, r);
+    } else {
+        e3(b, 0x48, 0x8B, 0x85);
+        emit_i32(b, slot_disp[slot]);
+        e1(b, 0x50);
+    }
+}
+
+fn emit_pop_local(b: bytes, slot: int, slot_reg: [int], slot_disp: [int]) {
+    let r = slot_reg[slot];
+    if r >= 0 {
+        emit_pop_reg(b, r);
+    } else {
+        e4(b, 0x58, 0x48, 0x89, 0x85);
+        emit_i32(b, slot_disp[slot]);
+    }
+}
+
+fn emit_epilogue(b: bytes, n_regs: int) {
+    if n_regs == 0 {
+        e3(b, 0x48, 0x89, 0xEC); // mov rsp, rbp
+    } else {
+        let off = (0 - (n_regs * 8)) & 0xFF;
+        e4(b, 0x48, 0x8D, 0x65, off); // lea rsp, [rbp - n_regs*8]
+        let ri = n_regs - 1;
+        while ri >= 0 {
+            emit_pop_reg(b, ri);
+            ri -= 1;
+        }
+    }
+    e2(b, 0x5D, 0xC3); // pop rbp; ret
+}
+
+fn is_cmp_op(c: OpCode) -> bool {
+    return c == OpCode::CmpEq || c == OpCode::CmpNe || c == OpCode::CmpLt || c == OpCode::CmpLe || c == OpCode::CmpGt || c == OpCode::CmpGe || c == OpCode::UCmpLt || c == OpCode::UCmpLe || c == OpCode::UCmpGt || c == OpCode::UCmpGe;
+}
+
+fn cmp_jcc_byte(c: OpCode) -> int {
+    if c == OpCode::CmpEq { return 0x84; }
+    if c == OpCode::CmpNe { return 0x85; }
+    if c == OpCode::CmpLt { return 0x8C; }
+    if c == OpCode::CmpLe { return 0x8E; }
+    if c == OpCode::CmpGt { return 0x8F; }
+    if c == OpCode::CmpGe { return 0x8D; }
+    if c == OpCode::UCmpLt { return 0x82; }
+    if c == OpCode::UCmpLe { return 0x86; }
+    if c == OpCode::UCmpGt { return 0x87; }
+    return 0x83;
+}
+
+fn is_i32(v: int) -> bool {
+    return v >= I32_MIN && v <= I32_MAX;
+}
+
+fn emit_call_rt_body(buf: bytes, rt_id: int, argc: int, is_sysv: bool, rsp_save_disp: int) {
+    if is_sysv {
+        if argc >= 4 { e1(buf, 0x59); }
+        if argc >= 3 { e1(buf, 0x5A); }
+        if argc >= 2 { e1(buf, 0x5E); }
+        if argc >= 1 { e1(buf, 0x5F); }
+        // mov [rbp + rsp_save_disp], rsp
+        e3(buf, 0x48, 0x89, 0xA5);
+        emit_i32(buf, rsp_save_disp);
+        e4(buf, 0x48, 0x83, 0xE4, 0xF0);
+        e3(buf, 0x41, 0xFF, 0x97);
+        emit_i32(buf, rt_id * 8);
+        // mov rsp, [rbp + rsp_save_disp]
+        e3(buf, 0x48, 0x8B, 0xA5);
+        emit_i32(buf, rsp_save_disp);
+    } else {
+        if argc >= 4 { e2(buf, 0x41, 0x59); }
+        if argc >= 3 { e2(buf, 0x41, 0x58); }
+        if argc >= 2 { e1(buf, 0x5A); }
+        if argc >= 1 { e1(buf, 0x59); }
+        // mov [rbp + rsp_save_disp], rsp
+        e3(buf, 0x48, 0x89, 0xA5);
+        emit_i32(buf, rsp_save_disp);
+        e8(buf, 0x48, 0x83, 0xE4, 0xF0, 0x48, 0x83, 0xEC, 0x20);
+        e3(buf, 0x41, 0xFF, 0x97);
+        emit_i32(buf, rt_id * 8);
+        // mov rsp, [rbp + rsp_save_disp]
+        e3(buf, 0x48, 0x8B, 0xA5);
+        emit_i32(buf, rsp_save_disp);
+    }
+}
+
 fn compile_ir(m: IrModule) -> CompiledCode {
-    return compile_ir_abi(m, false);
+    return compile_ir_opts(m, false, true);
 }
 
 fn compile_ir_abi(m: IrModule, is_sysv: bool) -> CompiledCode {
+    return compile_ir_opts(m, is_sysv, true);
+}
+
+fn compile_ir_opts(m: IrModule, is_sysv: bool, opt_enable: bool) -> CompiledCode {
     let buf = bytes_new();
     let func_offsets: [int] = [];
     for i in 0..len(m.funcs) {
@@ -111,50 +323,396 @@ fn compile_ir_abi(m: IrModule, is_sysv: bool) -> CompiledCode {
 
     for fi in 0..len(m.funcs) {
         let func = m.funcs[fi];
+        let nops = len(func.ops);
         func_offsets[fi] = bytes_len(buf);
 
-        // Prologue: push rbp; mov rbp, rsp; push rbx
-        e5(buf, 0x55, 0x48, 0x89, 0xE5, 0x53);
+        // Identify jump targets & count local accesses & detect CallRt
+        let is_target: [int] = [];
+        for i in 0..(nops + 1) { push(is_target, 0); }
+        let local_freq: [int] = [];
+        for i in 0..func.local_count { push(local_freq, 0); }
+        let has_call_rt = false;
 
-        if func.local_count > 0 {
-            e3(buf, 0x48, 0x81, 0xEC);
-            emit_i32(buf, func.local_count * 8);
+        for ip in 0..nops {
+            let op = func.ops[ip];
+            if op.code == OpCode::Jump || op.code == OpCode::JumpIfFalse || op.code == OpCode::JumpIfTrue {
+                if op.arg0 >= 0 && op.arg0 <= nops {
+                    is_target[op.arg0] = 1;
+                }
+            } else if op.code == OpCode::LoadLocal || op.code == OpCode::StoreLocal {
+                if op.arg0 >= 0 && op.arg0 < func.local_count {
+                    local_freq[op.arg0] += 1;
+                }
+            } else if op.code == OpCode::CallRt {
+                has_call_rt = true;
+            }
         }
 
-        // Copy arguments into local slots
+        // Assign top 4 hottest locals to callee-saved regs (rbx, r12, r13, r14)
+        let slot_reg: [int] = [];
+        let slot_disp: [int] = [];
+        for i in 0..func.local_count {
+            push(slot_reg, -1);
+            push(slot_disp, 0);
+        }
+        let n_regs = 0;
+        if opt_enable {
+            let max_regs = 4;
+            if func.local_count < max_regs { max_regs = func.local_count; }
+            for ri in 0..max_regs {
+                let best_slot = -1;
+                let best_freq = 0;
+                for s in 0..func.local_count {
+                    if slot_reg[s] == -1 && local_freq[s] > best_freq {
+                        best_freq = local_freq[s];
+                        best_slot = s;
+                    }
+                }
+                if best_slot < 0 { break; }
+                slot_reg[best_slot] = ri;
+                n_regs += 1;
+            }
+        }
+
+        let rsp_save_disp = 0;
+        let extra_slots = 0;
+        if has_call_rt {
+            extra_slots += 1;
+            rsp_save_disp = 0 - ((n_regs + extra_slots) * 8);
+        }
+        for s in 0..func.local_count {
+            if slot_reg[s] == -1 {
+                extra_slots += 1;
+                slot_disp[s] = 0 - ((n_regs + extra_slots) * 8);
+            }
+        }
+
+        // Prologue: push rbp; mov rbp, rsp; push used callee-saved regs
+        e4(buf, 0x55, 0x48, 0x89, 0xE5);
+        for ri in 0..n_regs {
+            emit_push_reg(buf, ri);
+        }
+        if extra_slots > 0 {
+            e3(buf, 0x48, 0x81, 0xEC);
+            emit_i32(buf, extra_slots * 8);
+        }
+
+        // Copy arguments into their allocated register or stack slot
         for i in 0..func.param_count {
             let src_disp = 16 + (func.param_count - 1 - i) * 8;
-            let dst_disp = -(16 + i * 8);
-            e3(buf, 0x48, 0x8B, 0x85);
-            emit_i32(buf, src_disp);
-            e3(buf, 0x48, 0x89, 0x85);
-            emit_i32(buf, dst_disp);
+            if slot_reg[i] >= 0 {
+                emit_mov_reg_rbp_disp(buf, slot_reg[i], src_disp);
+            } else {
+                e3(buf, 0x48, 0x8B, 0x85);
+                emit_i32(buf, src_disp);
+                e3(buf, 0x48, 0x89, 0x85);
+                emit_i32(buf, slot_disp[i]);
+            }
         }
 
         // Zero non-param locals
-        if func.local_count > func.param_count {
-            e2(buf, 0x31, 0xC0);
-            for i in func.param_count..func.local_count {
-                let dst_disp = -(16 + i * 8);
+        let zeroed_eax = false;
+        for i in func.param_count..func.local_count {
+            if slot_reg[i] >= 0 {
+                emit_xor_reg(buf, slot_reg[i]);
+            } else {
+                if !zeroed_eax {
+                    e2(buf, 0x31, 0xC0);
+                    zeroed_eax = true;
+                }
                 e3(buf, 0x48, 0x89, 0x85);
-                emit_i32(buf, dst_disp);
+                emit_i32(buf, slot_disp[i]);
             }
         }
 
         let ip_offsets: [int] = [];
-        for i in 0..(len(func.ops) + 1) {
+        for i in 0..(nops + 1) {
             push(ip_offsets, 0);
         }
         let jmp_fixups: [Fixup] = [];
 
-        for ip in 0..len(func.ops) {
+        let ip = 0;
+        while ip < nops {
             ip_offsets[ip] = bytes_len(buf);
             let op = func.ops[ip];
             let code = op.code;
 
+            // ===== Track 4 Peephole Super-Instruction Fusions =====
+            if opt_enable {
+                // F1: In-place local += / -= (4 ops): LoadLocal(d), (PushInt|LoadLocal), Add/Sub, StoreLocal(d)
+                if code == OpCode::LoadLocal && ip + 3 < nops && is_target[ip + 1] == 0 && is_target[ip + 2] == 0 && is_target[ip + 3] == 0 {
+                    let op1 = func.ops[ip + 1];
+                    let op2 = func.ops[ip + 2];
+                    let op3 = func.ops[ip + 3];
+                    let rd = slot_reg[op.arg0];
+                    if rd >= 0 && op3.code == OpCode::StoreLocal && op3.arg0 == op.arg0 && (op2.code == OpCode::Add || op2.code == OpCode::Sub) {
+                        if op1.code == OpCode::PushInt && is_i32(op1.arg0) {
+                            let ext = 0;
+                            if op2.code == OpCode::Sub { ext = 5; }
+                            emit_alu_reg_imm32(buf, ext, rd, op1.arg0);
+                            ip += 4;
+                            continue;
+                        }
+                        if op1.code == OpCode::LoadLocal && slot_reg[op1.arg0] >= 0 {
+                            let opc = 0x01;
+                            if op2.code == OpCode::Sub { opc = 0x29; }
+                            emit_rr(buf, opc, rd, slot_reg[op1.arg0]);
+                            ip += 4;
+                            continue;
+                        }
+                    }
+                    // F2: Direct Compare-and-Branch (4 ops): LoadLocal(a), (LoadLocal(b)|PushInt(imm32)), Cmp*, JumpIfFalse/True
+                    if is_cmp_op(op2.code) && (op3.code == OpCode::JumpIfFalse || op3.code == OpCode::JumpIfTrue) {
+                        let matched_cmp = false;
+                        if op1.code == OpCode::PushInt && is_i32(op1.arg0) {
+                            if rd >= 0 {
+                                emit_alu_reg_imm32(buf, 7, rd, op1.arg0);
+                            } else {
+                                e3(buf, 0x48, 0x81, 0xBD);
+                                emit_i32(buf, slot_disp[op.arg0]);
+                                emit_i32(buf, op1.arg0);
+                            }
+                            matched_cmp = true;
+                        } else if op1.code == OpCode::LoadLocal {
+                            let rb = slot_reg[op1.arg0];
+                            if rd >= 0 && rb >= 0 {
+                                emit_rr(buf, 0x39, rd, rb);
+                            } else {
+                                emit_load_local_to_rax(buf, op.arg0, slot_reg, slot_disp);
+                                if rb >= 0 {
+                                    emit_rax_alu_reg(buf, 0x39, rb);
+                                } else {
+                                    e3(buf, 0x48, 0x3B, 0x85);
+                                    emit_i32(buf, slot_disp[op1.arg0]);
+                                }
+                            }
+                            matched_cmp = true;
+                        }
+                        if matched_cmp {
+                            let jcc = cmp_jcc_byte(op2.code);
+                            if op3.code == OpCode::JumpIfFalse { jcc = jcc ^ 1; }
+                            e2(buf, 0x0F, jcc);
+                            let po = bytes_len(buf);
+                            emit_i32(buf, 0);
+                            push(jmp_fixups, Fixup { patch_off: po, target_id: op3.arg0 });
+                            ip += 4;
+                            continue;
+                        }
+                    }
+                }
+
+                // F3: Stack-LHS Compare-and-Branch (3 ops): LoadLocal(b)|PushInt(imm32), Cmp*, JumpIfFalse/True
+                if ip + 2 < nops && is_target[ip + 1] == 0 && is_target[ip + 2] == 0 {
+                    let op1 = func.ops[ip + 1];
+                    let op2 = func.ops[ip + 2];
+                    if is_cmp_op(op1.code) && (op2.code == OpCode::JumpIfFalse || op2.code == OpCode::JumpIfTrue) {
+                        if code == OpCode::PushInt && is_i32(op.arg0) {
+                            e2(buf, 0x58, 0x48);
+                            e1(buf, 0x3D); // cmp rax, imm32
+                            emit_i32(buf, op.arg0);
+                            let jcc = cmp_jcc_byte(op1.code);
+                            if op2.code == OpCode::JumpIfFalse { jcc = jcc ^ 1; }
+                            e2(buf, 0x0F, jcc);
+                            let po = bytes_len(buf);
+                            emit_i32(buf, 0);
+                            push(jmp_fixups, Fixup { patch_off: po, target_id: op2.arg0 });
+                            ip += 3;
+                            continue;
+                        }
+                        if code == OpCode::LoadLocal {
+                            e1(buf, 0x58); // pop rax
+                            let rb = slot_reg[op.arg0];
+                            if rb >= 0 {
+                                emit_rax_alu_reg(buf, 0x39, rb);
+                            } else {
+                                e3(buf, 0x48, 0x3B, 0x85);
+                                emit_i32(buf, slot_disp[op.arg0]);
+                            }
+                            let jcc = cmp_jcc_byte(op1.code);
+                            if op2.code == OpCode::JumpIfFalse { jcc = jcc ^ 1; }
+                            e2(buf, 0x0F, jcc);
+                            let po = bytes_len(buf);
+                            emit_i32(buf, 0);
+                            push(jmp_fixups, Fixup { patch_off: po, target_id: op2.arg0 });
+                            ip += 3;
+                            continue;
+                        }
+                    }
+
+                    // F4: Local Binary Arithmetic (3 ops): LoadLocal(a), (PushInt(imm32)|LoadLocal(b)), Add/Sub/Mul
+                    if code == OpCode::LoadLocal && (op2.code == OpCode::Add || op2.code == OpCode::Sub || op2.code == OpCode::Mul) {
+                        let matched_bin = false;
+                        if op1.code == OpCode::PushInt && is_i32(op1.arg0) && (op2.code == OpCode::Add || op2.code == OpCode::Sub) {
+                            emit_load_local_to_rax(buf, op.arg0, slot_reg, slot_disp);
+                            if op2.code == OpCode::Add { e2(buf, 0x48, 0x05); }
+                            else { e2(buf, 0x48, 0x2D); }
+                            emit_i32(buf, op1.arg0);
+                            matched_bin = true;
+                        } else if op1.code == OpCode::LoadLocal {
+                            emit_load_local_to_rax(buf, op.arg0, slot_reg, slot_disp);
+                            let rb = slot_reg[op1.arg0];
+                            if op2.code == OpCode::Add {
+                                if rb >= 0 { emit_rax_alu_reg(buf, 0x01, rb); }
+                                else { e3(buf, 0x48, 0x03, 0x85); emit_i32(buf, slot_disp[op1.arg0]); }
+                            } else if op2.code == OpCode::Sub {
+                                if rb >= 0 { emit_rax_alu_reg(buf, 0x29, rb); }
+                                else { e3(buf, 0x48, 0x2B, 0x85); emit_i32(buf, slot_disp[op1.arg0]); }
+                            } else {
+                                if rb >= 0 { emit_imul_rax_reg(buf, rb); }
+                                else { e4(buf, 0x48, 0x0F, 0xAF, 0x85); emit_i32(buf, slot_disp[op1.arg0]); }
+                            }
+                            matched_bin = true;
+                        }
+                        if matched_bin {
+                            // Fuse optional trailing StoreLocal or Ret!
+                            if ip + 3 < nops && is_target[ip + 3] == 0 {
+                                let op3 = func.ops[ip + 3];
+                                if op3.code == OpCode::StoreLocal {
+                                    emit_store_rax_to_local(buf, op3.arg0, slot_reg, slot_disp);
+                                    ip += 4;
+                                    continue;
+                                }
+                                if op3.code == OpCode::Ret {
+                                    emit_epilogue(buf, n_regs);
+                                    ip += 4;
+                                    continue;
+                                }
+                            }
+                            e1(buf, 0x50); // push rax
+                            ip += 3;
+                            continue;
+                        }
+                    }
+                }
+
+                // F5: 2-op Fusions
+                if ip + 1 < nops && is_target[ip + 1] == 0 {
+                    let op1 = func.ops[ip + 1];
+                    // PushInt + StoreLocal
+                    if code == OpCode::PushInt && op1.code == OpCode::StoreLocal {
+                        let rd = slot_reg[op1.arg0];
+                        if rd >= 0 {
+                            emit_mov_reg_imm(buf, rd, op.arg0);
+                        } else {
+                            emit_mov_rax_imm(buf, op.arg0);
+                            e3(buf, 0x48, 0x89, 0x85);
+                            emit_i32(buf, slot_disp[op1.arg0]);
+                        }
+                        ip += 2;
+                        continue;
+                    }
+                    // LoadLocal + StoreLocal
+                    if code == OpCode::LoadLocal && op1.code == OpCode::StoreLocal {
+                        if op.arg0 != op1.arg0 {
+                            let rs = slot_reg[op.arg0];
+                            let rd = slot_reg[op1.arg0];
+                            if rs >= 0 && rd >= 0 {
+                                emit_rr(buf, 0x89, rd, rs);
+                            } else {
+                                emit_load_local_to_rax(buf, op.arg0, slot_reg, slot_disp);
+                                emit_store_rax_to_local(buf, op1.arg0, slot_reg, slot_disp);
+                            }
+                        }
+                        ip += 2;
+                        continue;
+                    }
+                    // LoadLocal + JumpIfFalse/True
+                    if code == OpCode::LoadLocal && (op1.code == OpCode::JumpIfFalse || op1.code == OpCode::JumpIfTrue) {
+                        let ra = slot_reg[op.arg0];
+                        if ra >= 0 {
+                            emit_test_reg(buf, ra);
+                        } else {
+                            e3(buf, 0x48, 0x8B, 0x85);
+                            emit_i32(buf, slot_disp[op.arg0]);
+                            e3(buf, 0x48, 0x85, 0xC0);
+                        }
+                        let jcc = 0x84;
+                        if op1.code == OpCode::JumpIfTrue { jcc = 0x85; }
+                        e2(buf, 0x0F, jcc);
+                        let po = bytes_len(buf);
+                        emit_i32(buf, 0);
+                        push(jmp_fixups, Fixup { patch_off: po, target_id: op1.arg0 });
+                        ip += 2;
+                        continue;
+                    }
+                    // LoadLocal + Ret
+                    if code == OpCode::LoadLocal && op1.code == OpCode::Ret {
+                        emit_load_local_to_rax(buf, op.arg0, slot_reg, slot_disp);
+                        emit_epilogue(buf, n_regs);
+                        ip += 2;
+                        continue;
+                    }
+                    // PushInt + Ret
+                    if code == OpCode::PushInt && op1.code == OpCode::Ret {
+                        emit_mov_rax_imm(buf, op.arg0);
+                        emit_epilogue(buf, n_regs);
+                        ip += 2;
+                        continue;
+                    }
+                    // Cmp* + JumpIfFalse/True
+                    if is_cmp_op(code) && (op1.code == OpCode::JumpIfFalse || op1.code == OpCode::JumpIfTrue) {
+                        e5(buf, 0x59, 0x58, 0x48, 0x39, 0xC8);
+                        let jcc = cmp_jcc_byte(code);
+                        if op1.code == OpCode::JumpIfFalse { jcc = jcc ^ 1; }
+                        e2(buf, 0x0F, jcc);
+                        let po = bytes_len(buf);
+                        emit_i32(buf, 0);
+                        push(jmp_fixups, Fixup { patch_off: po, target_id: op1.arg0 });
+                        ip += 2;
+                        continue;
+                    }
+                    // Add/Sub + Ret
+                    if (code == OpCode::Add || code == OpCode::Sub) && op1.code == OpCode::Ret {
+                        if code == OpCode::Add { e5(buf, 0x59, 0x58, 0x48, 0x01, 0xC8); }
+                        else { e5(buf, 0x59, 0x58, 0x48, 0x29, 0xC8); }
+                        emit_epilogue(buf, n_regs);
+                        ip += 2;
+                        continue;
+                    }
+                    // Call + StoreLocal / Pop / Ret
+                    if code == OpCode::Call && (op1.code == OpCode::StoreLocal || op1.code == OpCode::Pop || op1.code == OpCode::Ret) {
+                        e1(buf, 0xE8);
+                        let po = bytes_len(buf);
+                        emit_i32(buf, 0);
+                        push(call_fixups, Fixup { patch_off: po, target_id: op.arg0 });
+                        if op.arg1 > 0 {
+                            e3(buf, 0x48, 0x81, 0xC4);
+                            emit_i32(buf, op.arg1 * 8);
+                        }
+                        if op1.code == OpCode::StoreLocal {
+                            emit_store_rax_to_local(buf, op1.arg0, slot_reg, slot_disp);
+                        } else if op1.code == OpCode::Ret {
+                            emit_epilogue(buf, n_regs);
+                        }
+                        ip += 2;
+                        continue;
+                    }
+                    // CallRt + StoreLocal / Pop / Ret
+                    if code == OpCode::CallRt && (op1.code == OpCode::StoreLocal || op1.code == OpCode::Pop || op1.code == OpCode::Ret) {
+                        emit_call_rt_body(buf, op.arg0, op.arg1, is_sysv, rsp_save_disp);
+                        if op1.code == OpCode::StoreLocal {
+                            emit_store_rax_to_local(buf, op1.arg0, slot_reg, slot_disp);
+                        } else if op1.code == OpCode::Ret {
+                            emit_epilogue(buf, n_regs);
+                        }
+                        ip += 2;
+                        continue;
+                    }
+                    // PushInt(imm32) + Add/Sub (stack LHS)
+                    if code == OpCode::PushInt && is_i32(op.arg0) && (op1.code == OpCode::Add || op1.code == OpCode::Sub) {
+                        if op1.code == OpCode::Add { e4(buf, 0x48, 0x81, 0x04, 0x24); }
+                        else { e4(buf, 0x48, 0x81, 0x2C, 0x24); }
+                        emit_i32(buf, op.arg0);
+                        ip += 2;
+                        continue;
+                    }
+                }
+            }
+
+            // ===== Standard Single-Op Emission =====
             if code == OpCode::PushInt {
                 let v = op.arg0;
-                if v >= I32_MIN && v <= I32_MAX {
+                if is_i32(v) {
                     e1(buf, 0x68);
                     emit_i32(buf, v);
                 } else {
@@ -169,14 +727,9 @@ fn compile_ir_abi(m: IrModule, is_sysv: bool) -> CompiledCode {
                 push(str_fixups, Fixup { patch_off: po, target_id: op.arg0 });
                 e1(buf, 0x50);
             } else if code == OpCode::LoadLocal {
-                let disp = -(16 + op.arg0 * 8);
-                e3(buf, 0x48, 0x8B, 0x85);
-                emit_i32(buf, disp);
-                e1(buf, 0x50);
+                emit_push_local(buf, op.arg0, slot_reg, slot_disp);
             } else if code == OpCode::StoreLocal {
-                let disp = -(16 + op.arg0 * 8);
-                e4(buf, 0x58, 0x48, 0x89, 0x85);
-                emit_i32(buf, disp);
+                emit_pop_local(buf, op.arg0, slot_reg, slot_disp);
             } else if code == OpCode::Pop {
                 e1(buf, 0x58);
             } else if code == OpCode::Dup {
@@ -221,17 +774,8 @@ fn compile_ir_abi(m: IrModule, is_sysv: bool) -> CompiledCode {
                 else if op.arg0 == 3 { e6(buf, 0x58, 0x48, 0x0F, 0xB7, 0xC0, 0x50); }
                 else if op.arg0 == 4 { e5(buf, 0x58, 0x48, 0x63, 0xC0, 0x50); }
                 else if op.arg0 == 5 { e4(buf, 0x58, 0x89, 0xC0, 0x50); }
-            } else if code == OpCode::CmpEq || code == OpCode::CmpNe || code == OpCode::CmpLt || code == OpCode::CmpLe || code == OpCode::CmpGt || code == OpCode::CmpGe || code == OpCode::UCmpLt || code == OpCode::UCmpLe || code == OpCode::UCmpGt || code == OpCode::UCmpGe {
-                let setcc = 0x94;
-                if code == OpCode::CmpNe { setcc = 0x95; }
-                else if code == OpCode::CmpLt { setcc = 0x9C; }
-                else if code == OpCode::CmpLe { setcc = 0x9E; }
-                else if code == OpCode::CmpGt { setcc = 0x9F; }
-                else if code == OpCode::CmpGe { setcc = 0x9D; }
-                else if code == OpCode::UCmpLt { setcc = 0x92; }
-                else if code == OpCode::UCmpLe { setcc = 0x96; }
-                else if code == OpCode::UCmpGt { setcc = 0x97; }
-                else if code == OpCode::UCmpGe { setcc = 0x93; }
+            } else if is_cmp_op(code) {
+                let setcc = cmp_jcc_byte(code) + 0x10;
                 e7(buf, 0x59, 0x58, 0x48, 0x39, 0xC8, 0x0F, setcc);
                 e6(buf, 0xC0, 0x48, 0x0F, 0xB6, 0xC0, 0x50);
             } else if code == OpCode::Jump {
@@ -260,31 +804,11 @@ fn compile_ir_abi(m: IrModule, is_sysv: bool) -> CompiledCode {
                 }
                 e1(buf, 0x50);
             } else if code == OpCode::CallRt {
-                let rt_id = op.arg0;
-                let argc = op.arg1;
-                if is_sysv {
-                    // System V AMD64 ABI: rdi, rsi, rdx, rcx (no shadow space)
-                    if argc >= 4 { e1(buf, 0x59); } // pop rcx
-                    if argc >= 3 { e1(buf, 0x5A); } // pop rdx
-                    if argc >= 2 { e1(buf, 0x5E); } // pop rsi
-                    if argc >= 1 { e1(buf, 0x5F); } // pop rdi
-                    e7(buf, 0x48, 0x89, 0xE3, 0x48, 0x83, 0xE4, 0xF0);
-                    e3(buf, 0x41, 0xFF, 0x97);
-                    emit_i32(buf, rt_id * 8);
-                    e4(buf, 0x48, 0x89, 0xDC, 0x50);
-                } else {
-                    // Windows x64 ABI: rcx, rdx, r8, r9 + 32-byte shadow space
-                    if argc >= 4 { e2(buf, 0x41, 0x59); }
-                    if argc >= 3 { e2(buf, 0x41, 0x58); }
-                    if argc >= 2 { e1(buf, 0x5A); }
-                    if argc >= 1 { e1(buf, 0x59); }
-                    e7(buf, 0x48, 0x89, 0xE3, 0x48, 0x83, 0xE4, 0xF0);
-                    e7(buf, 0x48, 0x83, 0xEC, 0x20, 0x41, 0xFF, 0x97);
-                    emit_i32(buf, rt_id * 8);
-                    e4(buf, 0x48, 0x89, 0xDC, 0x50);
-                }
+                emit_call_rt_body(buf, op.arg0, op.arg1, is_sysv, rsp_save_disp);
+                e1(buf, 0x50);
             } else if code == OpCode::Ret {
-                e8(buf, 0x58, 0x48, 0x8D, 0x65, 0xF8, 0x5B, 0x5D, 0xC3);
+                e1(buf, 0x58); // pop rax
+                emit_epilogue(buf, n_regs);
             } else if code == OpCode::LoadField {
                 e1(buf, 0x58);
                 if op.arg1 == 1 { e4(buf, 0x48, 0x0F, 0xBE, 0x80); }
@@ -304,8 +828,9 @@ fn compile_ir_abi(m: IrModule, is_sysv: bool) -> CompiledCode {
                 else { e3(buf, 0x48, 0x89, 0x88); }
                 emit_i32(buf, op.arg0);
             }
+            ip += 1;
         }
-        ip_offsets[len(func.ops)] = bytes_len(buf);
+        ip_offsets[nops] = bytes_len(buf);
 
         for i in 0..len(jmp_fixups) {
             let fx = jmp_fixups[i];
@@ -348,11 +873,19 @@ fn build_string_pool(strings: [str]) -> StringPool {
 }
 
 fn jit_run(m: IrModule) -> int {
-    return jit_run_func(m, m.main_func_id);
+    return jit_run_func_opts(m, m.main_func_id, true);
+}
+
+fn jit_run_opts(m: IrModule, opt_enable: bool) -> int {
+    return jit_run_func_opts(m, m.main_func_id, opt_enable);
 }
 
 fn jit_run_func(m: IrModule, func_id: int) -> int {
-    let compiled = compile_ir(m);
+    return jit_run_func_opts(m, func_id, true);
+}
+
+fn jit_run_func_opts(m: IrModule, func_id: int, opt_enable: bool) -> int {
+    let compiled = compile_ir_opts(m, false, opt_enable);
     let img = compiled.code;
     align_buf(img, 8);
     let pool_base = bytes_len(img);

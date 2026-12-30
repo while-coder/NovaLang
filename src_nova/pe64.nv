@@ -909,7 +909,11 @@ fn write_sect_hdr(hdr: bytes, off: int, name: str, vsize: int, vrva: int, rsize:
 }
 
 fn emit_pe64(m: IrModule) -> bytes {
-    let compiled = compile_ir(m);
+    return emit_pe64_opts(m, true);
+}
+
+fn emit_pe64_opts(m: IrModule, opt_enable: bool) -> bytes {
+    let compiled = compile_ir_opts(m, false, opt_enable);
 
     let r = new_rt_emitter();
     emit_start(r);

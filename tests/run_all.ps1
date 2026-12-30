@@ -52,7 +52,11 @@ $direct_out = (& $stage2 jit tests\smoke.nv meta_ok) -join "`n"
 if ($meta_out -ne $direct_out) { throw "Meta-Interp->JIT mismatch!" }
 Write-Host "PASS: Stage2 Interp(novac) -> JIT(smoke.nv) matches direct JIT!"
 
-Write-Host "`n=== 5. Multi-Platform Cross-Compilation (--target c, linux-x64, freebsd-x64) ==="
+Write-Host "`n=== 5. Track 4 Differential Fuzzer (40 Random Programs x 4 Engines) ==="
+python tests\fuzz_diff.py $stage2 40
+if ($LASTEXITCODE -ne 0) { throw "Differential fuzzer failed!" }
+
+Write-Host "`n=== 6. Track 2 Multi-Platform Targets (--target c, llvm, linux-x64, freebsd-x64) ==="
 & $stage2 aot tests\fixed_and_compact.nv --target c -o build\fc.c
 if ($LASTEXITCODE -ne 0) { throw "C99 emit fc.c failed" }
 & $stage2 aot tests\full_runtime.nv --target c -o build\fr.c
@@ -67,8 +71,8 @@ $vcvars = @(
 ) | Where-Object { Test-Path $_ } | Select-Object -First 1
 
 if (-not $vcvars) { throw "Could not find vcvars64.bat to compile --target c outputs" }
-cmd /c "call `"$vcvars`" >nul && cl /nologo /O2 /W3 /Fo:build\ /Fe:build\fc_c.exe build\fc.c && cl /nologo /O2 /W3 /Fo:build\ /Fe:build\fr_c.exe build\fr.c && cl /nologo /O2 /W3 /Fo:build\ /Fe:build\nova_from_c.exe build\nova_c.c"
-if ($LASTEXITCODE -ne 0) { throw "MSVC cl.exe failed on C99 outputs" }
+cmd /c "call `"$vcvars`" >nul && cl /nologo /O2 /W3 /Fo:build\ /Fe:build\fc_c.exe build\fc.c && cl /nologo /O2 /W3 /Fo:build\ /Fe:build\fr_c.exe build\fr.c && cl /nologo /O2 /W3 /Fo:build\ /Fe:build\nova_from_c.exe build\nova_c.c && cl /nologo /O2 /W3 /c /Fo:build\nova_rt.obj runtime\nova_rt.c"
+if ($LASTEXITCODE -ne 0) { throw "MSVC cl.exe failed on C99 / runtime outputs" }
 
 $fc_c_out = (& .\build\fc_c.exe) -join "`n"
 $fr_c_out = (& .\build\fr_c.exe) -join "`n"
@@ -81,6 +85,21 @@ if ($LASTEXITCODE -ne 0) { throw "nova_from_c.exe self-compile failed!" }
 $hc = (Get-FileHash build\stage_from_c.exe -Algorithm SHA256).Hash
 if ($hc -ne $h2) { throw "Cross-backend self-hosting hash mismatch ($hc != $h2)!" }
 Write-Host "PASS: --target c (C99) parity + cross-backend self-hosting bit-identical ($hc)!"
+
+# Track 2 LLVM IR (.ll) strict SSA & CFG verification
+& $stage2 aot tests\fixed_and_compact.nv --target llvm -o build\fc.ll
+& $stage2 aot tests\full_runtime.nv --target llvm -o build\fr.ll
+& $stage2 aot src_nova\main.nv --target llvm -o build\nova.ll
+& .\build\nova_from_c.exe aot src_nova\main.nv --target llvm -o build\nova_from_c.ll
+if ((Get-FileHash build\nova.ll -Algorithm SHA256).Hash -ne (Get-FileHash build\nova_from_c.ll -Algorithm SHA256).Hash) {
+    throw "Cross-backend LLVM IR determinism mismatch!"
+}
+python tests\verify_llvm_ir.py build\fc.ll
+if ($LASTEXITCODE -ne 0) { throw "LLVM IR verify failed on fc.ll" }
+python tests\verify_llvm_ir.py build\fr.ll
+if ($LASTEXITCODE -ne 0) { throw "LLVM IR verify failed on fr.ll" }
+python tests\verify_llvm_ir.py build\nova.ll
+if ($LASTEXITCODE -ne 0) { throw "LLVM IR verify failed on nova.ll" }
 
 # Standalone zero-dependency static ELF64 targets (linux-x64 & freebsd-x64)
 & $stage2 aot tests\fixed_and_compact.nv --target linux-x64 -o build\fc_linux
@@ -105,9 +124,9 @@ $badTgtJson = (& $stage2 aot examples\hello.nv --target bogus --json-diag 2>&1) 
 if ($LASTEXITCODE -ne 1 -or ($badTgtJson | ConvertFrom-Json).code -ne "E_TARGET") {
     throw "Expected E_TARGET for unknown target, got: $badTgtJson"
 }
-Write-Host "PASS: ELF64 (linux-x64 & freebsd-x64) verified & deterministic across PE64/C99 compilers!"
+Write-Host "PASS: All 5 AOT targets (windows-x64, linux-x64, freebsd-x64, c, llvm) verified & deterministic!"
 
-Write-Host "`n=== 6. Static Type-Checker Negative Tests ==="
+Write-Host "`n=== 7. Static Type-Checker Negative Tests ==="
 $negCases = @(
     @{ name = "type_mismatch"; code = 'fn main() { let x: int = "hello"; }' },
     @{ name = "bad_if_cond";   code = 'fn main() { if 123 { println("no"); } }' },
@@ -126,7 +145,7 @@ foreach ($tc in $negCases) {
 }
 Write-Host "PASS: All $($negCases.Count) invalid programs rejected!"
 
-Write-Host "`n=== 7. AI-Native Sandbox, Quotas, Safety Guards, Inline Tests & JSON Diag ==="
+Write-Host "`n=== 8. AI-Native Sandbox, Quotas, Safety Guards, Inline Tests & JSON Diag ==="
 $tj2 = (& $stage2 test tests\inline_tests.nv --sandbox --fuel 50000 --mem-limit 65536 --json-diag) -join ""
 $parsedTest = $tj2 | ConvertFrom-Json
 if (-not $parsedTest.ok -or $parsedTest.passed -ne 3 -or $parsedTest.failed -ne 0) {
@@ -184,15 +203,20 @@ if ($mtObj.passed -ne 2 -or $mtObj.failed -ne 2 -or $mtObj.tests[1].code -ne "E_
 }
 Write-Host "PASS: All sandbox, fuel, mem-limit, traversal, OOB, div-zero, assert, inline-test & JSON-diag tests passed!"
 
-Write-Host "`n=== 8. Performance Benchmark (Interp vs JIT vs Native AOT vs C99 -O2) ==="
-Write-Host -NoNewline "[Interp] "
+Write-Host "`n=== 9. Performance Benchmark (Interp vs Baseline vs Track 4 vs Track 2 C99) ==="
+Write-Host -NoNewline "[Interp      ] "
 & $stage2 interp examples\bench.nv
-Write-Host -NoNewline "[JIT   ] "
+Write-Host -NoNewline "[JIT --no-opt] "
+& $stage2 jit examples\bench.nv --no-opt
+Write-Host -NoNewline "[JIT Track 4 ] "
 & $stage2 jit examples\bench.nv
+& $stage2 aot examples\bench.nv --no-opt -o build\bench_noopt.exe
 & $stage2 aot examples\bench.nv -o build\bench.exe
-Write-Host -NoNewline "[AOT   ] "
-& .\build\bench.exe
 & $stage2 aot examples\bench.nv --target c -o build\bench.c
 cmd /c "call `"$vcvars`" >nul && cl /nologo /O2 /W3 /Fo:build\ /Fe:build\bench_c.exe build\bench.c >nul"
-Write-Host -NoNewline "[C99-O2] "
+Write-Host -NoNewline "[AOT --no-opt] "
+& .\build\bench_noopt.exe
+Write-Host -NoNewline "[AOT Track 4 ] "
+& .\build\bench.exe
+Write-Host -NoNewline "[C99 Track 2 ] "
 & .\build\bench_c.exe
