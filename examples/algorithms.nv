@@ -1,0 +1,110 @@
+// Example 5: Classic Algorithms in Pure Nova
+// Demonstrates: QuickSort, Binary Search, BFS Shortest Path, and 0/1 Knapsack DP.
+
+fn swap(a: [int], i: int, j: int) {
+    let t = a[i];
+    a[i] = a[j];
+    a[j] = t;
+}
+
+fn qsort(a: [int], lo: int, hi: int) {
+    if lo >= hi { return; }
+    let pivot = a[(lo + hi) / 2];
+    let i = lo;
+    let j = hi;
+    while i <= j {
+        while a[i] < pivot { i += 1; }
+        while a[j] > pivot { j -= 1; }
+        if i <= j {
+            swap(a, i, j);
+            i += 1;
+            j -= 1;
+        }
+    }
+    if lo < j { qsort(a, lo, j); }
+    if i < hi { qsort(a, i, hi); }
+}
+
+fn binary_search(a: [int], target: int) -> int {
+    let lo = 0;
+    let hi = len(a) - 1;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        if a[mid] == target { return mid; }
+        if a[mid] < target { lo = mid + 1; }
+        else { hi = mid - 1; }
+    }
+    return -1;
+}
+
+// Unweighted directed graph BFS shortest path (adjacency list stored flat)
+fn bfs_shortest_path(n: int, edges_u: [int], edges_v: [int], src: int, dst: int) -> int {
+    let dist: [int] = [];
+    for i in 0..n { push(dist, -1); }
+    let q: [int] = [];
+    dist[src] = 0;
+    push(q, src);
+    let head = 0;
+    while head < len(q) {
+        let u = q[head];
+        head += 1;
+        if u == dst { return dist[u]; }
+        for e in 0..len(edges_u) {
+            if edges_u[e] == u {
+                let v = edges_v[e];
+                if dist[v] < 0 {
+                    dist[v] = dist[u] + 1;
+                    push(q, v);
+                }
+            }
+        }
+    }
+    return -1;
+}
+
+// 0/1 Knapsack Dynamic Programming
+fn knapsack(weights: [int], values: [int], cap: int) -> int {
+    let dp: [int] = [];
+    for w in 0..(cap + 1) { push(dp, 0); }
+    for i in 0..len(weights) {
+        let wt = weights[i];
+        let val = values[i];
+        let w = cap;
+        while w >= wt {
+            let cand = dp[w - wt] + val;
+            if cand > dp[w] { dp[w] = cand; }
+            w -= 1;
+        }
+    }
+    return dp[cap];
+}
+
+test "quicksort and binary search" {
+    let a = [42, -7, 19, 0, 99, 3, -7, 15, 8];
+    qsort(a, 0, len(a) - 1);
+    for i in 1..len(a) { assert(a[i - 1] <= a[i]); }
+    assert(binary_search(a, 19) >= 0);
+    assert(binary_search(a, 100) == -1);
+}
+
+test "BFS shortest path and 0/1 knapsack" {
+    let eu = [0, 0, 1, 2, 3, 4];
+    let ev = [1, 2, 3, 4, 5, 3];
+    assert(bfs_shortest_path(6, eu, ev, 0, 5) == 3);
+    assert(knapsack([2, 3, 4, 5], [3, 4, 5, 6], 5) == 7);
+}
+
+fn main() -> int {
+    let data = [64, 25, 12, 22, 11, 90, -5, 38, 1, 47];
+    qsort(data, 0, len(data) - 1);
+    let idx = binary_search(data, 38);
+
+    let eu = [0, 0, 1, 2, 3, 4, 2];
+    let ev = [1, 2, 3, 4, 5, 5, 5];
+    let hops = bfs_shortest_path(6, eu, ev, 0, 5);
+
+    let best = knapsack([10, 20, 30, 15], [60, 100, 120, 75], 50);
+    println("sorted_min=" + int_to_str(data[0]) + " sorted_max=" + int_to_str(data[len(data) - 1]) + " idx_38=" + int_to_str(idx));
+    println("bfs_hops=" + int_to_str(hops) + " knapsack_best=" + int_to_str(best));
+    return 0;
+}

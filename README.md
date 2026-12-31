@@ -39,6 +39,22 @@
 .\build\nova.exe aot    build\arena.nvb --target llvm        -o build\arena.ll
 ```
 
+## Examples (`examples/`)
+
+Every example below runs identically via `interp`, `jit`, `aot`, and packed `.nvb` (and includes inline `test "..."` blocks runnable via `nova test examples/<file>.nv --sandbox`):
+
+| Example | Highlights |
+|---|---|
+| `examples/hello.nv` | Minimal Hello World |
+| `examples/bench.nv` | Recursive `fib(32)` + Prime Sieve (`50,000`) benchmark |
+| `examples/binary_protocol.nv` | `packed struct` 12-byte network header, big-endian wire codec, CRC-16, zero-header `sizeof`/`offsetof` |
+| `examples/arena_server_sim.nv` | 10,000 simulated HTTP requests (`5.68 MB` cumulative) with `arena {}` + auto-reclaimed handler (`live_bytes_delta=0`) |
+| `examples/json_parser.nv` | Pure-Nova recursive-descent JSON validator & nested object/array key extractor |
+| `examples/crypto_fnv_sha.nv` | True unsigned `u64` FNV-1a 64-bit, SplitMix64, and RFC 4648 Base64 encode/decode |
+| `examples/algorithms.nv` | QuickSort, Binary Search, Graph BFS shortest path, and 0/1 Knapsack DP |
+| `examples/mini_vm.nv` | Mini arithmetic expression compiler + stack bytecode VM written in ~130 lines of Nova |
+| `examples/cli_wordcount.nv` | Practical `wc`-style line/word/byte CLI tool (works standalone or under `--sandbox --allow-read`) |
+
 ## Verified Results
 
 - **8-Way Bit-Identical Pure Nova Self-Hosting Fixpoint** (`379,392` bytes, `9041A83763B7CC21FF683D9B01906F09F086494CCB2D0AEC822101817476BEA9`):

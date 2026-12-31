@@ -1,0 +1,85 @@
+// Example 2: Zero-Leak Request Processing Loop with Escape-Safe Arena Memory
+// Demonstrates: automatic non-escaping function reclamation, explicit `arena { ... }`,
+//               `live_bytes()` vs cumulative `heap_bytes()`, zero manual `free()`, zero GC pauses.
+
+struct HttpReq {
+    method: str,
+    path: str,
+    query: str,
+}
+
+fn find_char(s: str, ch: int, start: int) -> int {
+    for i in start..len(s) {
+        if s[i] == ch { return i; }
+    }
+    return -1;
+}
+
+fn parse_request_line(line: str) -> HttpReq {
+    let sp1 = find_char(line, ' ', 0);
+    if sp1 < 0 {
+        return HttpReq { method: "BAD", path: "/", query: "" };
+    }
+    let method = str_slice(line, 0, sp1);
+    let sp2 = find_char(line, ' ', sp1 + 1);
+    let target = "";
+    if sp2 < 0 {
+        target = str_slice(line, sp1 + 1, len(line));
+    } else {
+        target = str_slice(line, sp1 + 1, sp2);
+    }
+    let qpos = find_char(target, '?', 0);
+    if qpos < 0 {
+        return HttpReq { method: method, path: target, query: "" };
+    }
+    return HttpReq {
+        method: method,
+        path: str_slice(target, 0, qpos),
+        query: str_slice(target, qpos + 1, len(target)),
+    };
+}
+
+// Non-escaping function: compiler AUTOMATICALLY reclaims all temporary strings/structs/buffers on return!
+fn handle_request(req_id: int, raw_line: str) -> int {
+    let req = parse_request_line(raw_line);
+    let resp = "HTTP/1.1 200 OK\r\nX-Req: " + int_to_str(req_id) + "\r\n\r\n" + req.method + ":" + req.path + "?" + req.query;
+    let code = 200;
+    if req.method == "BAD" { code = 400; }
+    return code + len(resp);
+}
+
+test "1000 requests leave live_bytes completely flat" {
+    let l0 = live_bytes();
+    let total = 0;
+    for i in 0..1000 {
+        arena {
+            let line = "GET /api/v1/items?page=" + int_to_str(i) + " HTTP/1.1";
+            total += handle_request(i, line);
+        }
+    }
+    let l1 = live_bytes();
+    assert(l1 == l0, "memory leaked across requests!");
+    assert(total > 200000);
+}
+
+fn main() -> int {
+    let l0 = live_bytes();
+    let h0 = heap_bytes();
+    let checksum = 0;
+    let count = 10000;
+
+    for i in 0..count {
+        arena {
+            let line = "POST /v1/eval?id=" + int_to_str(i) + "&mode=fast HTTP/1.1";
+            checksum += handle_request(i, line);
+        }
+    }
+
+    let l1 = live_bytes();
+    let h1 = heap_bytes();
+    println("requests=" + int_to_str(count) + " checksum=" + int_to_str(checksum));
+    println("cumulative_allocated_bytes=" + int_to_str(h1 - h0));
+    println("live_bytes_delta=" + int_to_str(l1 - l0));
+    assert(l1 == l0, "expected zero live bytes delta");
+    return 0;
+}

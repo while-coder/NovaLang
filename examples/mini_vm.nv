@@ -1,0 +1,132 @@
+// Example 6: Mini Expression Compiler & Stack Bytecode VM in Pure Nova
+// Demonstrates: writing a tiny compiler + VM (lexer, recursive-descent parser,
+//               bytecode emitter, stack VM) inside ~130 lines of Nova.
+
+enum MiniOp {
+    Push,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Neg,
+}
+
+struct Inst {
+    op: MiniOp,
+    val: int,
+}
+
+struct ExprCompiler {
+    src: str,
+    pos: int,
+    code: [Inst],
+}
+
+fn ec_ws(c: ExprCompiler) {
+    while c.pos < len(c.src) && (c.src[c.pos] == ' ' || c.src[c.pos] == '\t') {
+        c.pos += 1;
+    }
+}
+
+fn ec_peek(c: ExprCompiler) -> int {
+    ec_ws(c);
+    if c.pos >= len(c.src) { return 0; }
+    return c.src[c.pos];
+}
+
+fn ec_parse_primary(c: ExprCompiler) {
+    let ch = ec_peek(c);
+    if ch == '(' {
+        c.pos += 1;
+        ec_parse_add(c);
+        assert(ec_peek(c) == ')', "missing ')'");
+        c.pos += 1;
+        return;
+    }
+    if ch == '-' {
+        c.pos += 1;
+        ec_parse_primary(c);
+        push(c.code, Inst { op: MiniOp::Neg, val: 0 });
+        return;
+    }
+    let val = 0;
+    let digits = 0;
+    while c.pos < len(c.src) && c.src[c.pos] >= '0' && c.src[c.pos] <= '9' {
+        val = val * 10 + (c.src[c.pos] - '0');
+        c.pos += 1;
+        digits += 1;
+    }
+    assert(digits > 0, "expected number");
+    push(c.code, Inst { op: MiniOp::Push, val: val });
+}
+
+fn ec_parse_mul(c: ExprCompiler) {
+    ec_parse_primary(c);
+    while true {
+        let ch = ec_peek(c);
+        if ch == '*' || ch == '/' {
+            c.pos += 1;
+            ec_parse_primary(c);
+            if ch == '*' { push(c.code, Inst { op: MiniOp::Mul, val: 0 }); }
+            else { push(c.code, Inst { op: MiniOp::Div, val: 0 }); }
+        } else {
+            break;
+        }
+    }
+}
+
+fn ec_parse_add(c: ExprCompiler) {
+    ec_parse_mul(c);
+    while true {
+        let ch = ec_peek(c);
+        if ch == '+' || ch == '-' {
+            c.pos += 1;
+            ec_parse_mul(c);
+            if ch == '+' { push(c.code, Inst { op: MiniOp::Add, val: 0 }); }
+            else { push(c.code, Inst { op: MiniOp::Sub, val: 0 }); }
+        } else {
+            break;
+        }
+    }
+}
+
+fn run_mini_vm(code: [Inst]) -> int {
+    let stk: [int] = [];
+    for i in 0..len(code) {
+        let ins = code[i];
+        match ins.op {
+            MiniOp::Push => { push(stk, ins.val); }
+            MiniOp::Add  => { let b = pop(stk); let a = pop(stk); push(stk, a + b); }
+            MiniOp::Sub  => { let b = pop(stk); let a = pop(stk); push(stk, a - b); }
+            MiniOp::Mul  => { let b = pop(stk); let a = pop(stk); push(stk, a * b); }
+            MiniOp::Div  => { let b = pop(stk); let a = pop(stk); push(stk, a / b); }
+            MiniOp::Neg  => { let a = pop(stk); push(stk, -a); }
+        }
+    }
+    return pop(stk);
+}
+
+fn eval_expr(expr: str) -> int {
+    let c = ExprCompiler { src: expr, pos: 0, code: [] };
+    ec_parse_add(c);
+    return run_mini_vm(c.code);
+}
+
+test "operator precedence, parentheses, and unary minus" {
+    assert(eval_expr("2 + 3 * 4") == 14);
+    assert(eval_expr("(2 + 3) * 4") == 20);
+    assert(eval_expr("-(10 + 25) * 3 + 100 / 4") == -80);
+}
+
+fn main() -> int {
+    let exprs = [
+        "1 + 2 * 3 + 4",
+        "(10 + 25) * 3 - 42 / 7",
+        "-(5 * 6) + (100 - 20) / 4",
+    ];
+    for i in 0..len(exprs) {
+        let e = exprs[i];
+        println(e + " = " + int_to_str(eval_expr(e)));
+    }
+    return 0;
+}

@@ -1,0 +1,139 @@
+// Example 1: Zero-Header Compact & Packed Struct Binary Protocol Codec
+// Demonstrates: packed struct, i8..u64 fixed-width types, sizeof/alignof/offsetof,
+//               endian encoding/decoding, CRC-16 checksum, and inline sandbox tests.
+
+packed struct PacketHeader {
+    magic: u16,
+    version: u8,
+    flags: u8,
+    seq: u32,
+    payload_len: u16,
+    crc16: u16,
+}
+
+struct Vec3i {
+    x: i32,
+    y: i32,
+    z: i32,
+}
+
+fn crc16_ccitt(data: bytes) -> u16 {
+    let crc: u16 = 0xFFFF;
+    for i in 0..bytes_len(data) {
+        let b: u16 = (bytes_get(data, i) & 0xFF) as u16;
+        crc = crc ^ (b << 8);
+        for bit in 0..8 {
+            if (crc & 0x8000) != 0 {
+                crc = (crc << 1) ^ 0x1021;
+            } else {
+                crc = crc << 1;
+            }
+        }
+    }
+    return crc;
+}
+
+fn push_u16_be(out: bytes, v: u16) {
+    let n = v as int;
+    bytes_push(out, (n >> 8) & 0xFF);
+    bytes_push(out, n & 0xFF);
+}
+
+fn push_u32_be(out: bytes, v: u32) {
+    let n = v as int;
+    bytes_push(out, (n >> 24) & 0xFF);
+    bytes_push(out, (n >> 16) & 0xFF);
+    bytes_push(out, (n >> 8) & 0xFF);
+    bytes_push(out, n & 0xFF);
+}
+
+fn read_u16_be(buf: bytes, off: int) -> u16 {
+    let hi = bytes_get(buf, off) & 0xFF;
+    let lo = bytes_get(buf, off + 1) & 0xFF;
+    return ((hi << 8) | lo) as u16;
+}
+
+fn read_u32_be(buf: bytes, off: int) -> u32 {
+    let b0 = bytes_get(buf, off) & 0xFF;
+    let b1 = bytes_get(buf, off + 1) & 0xFF;
+    let b2 = bytes_get(buf, off + 2) & 0xFF;
+    let b3 = bytes_get(buf, off + 3) & 0xFF;
+    return ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) as u32;
+}
+
+fn encode_packet(hdr: PacketHeader, payload: bytes) -> bytes {
+    let out = bytes_new();
+    push_u16_be(out, hdr.magic);
+    bytes_push(out, hdr.version as int);
+    bytes_push(out, hdr.flags as int);
+    push_u32_be(out, hdr.seq);
+    push_u16_be(out, hdr.payload_len);
+    push_u16_be(out, hdr.crc16);
+    bytes_append(out, payload);
+    return out;
+}
+
+fn decode_header(wire: bytes) -> PacketHeader {
+    return PacketHeader {
+        magic: read_u16_be(wire, 0),
+        version: (bytes_get(wire, 2) & 0xFF) as u8,
+        flags: (bytes_get(wire, 3) & 0xFF) as u8,
+        seq: read_u32_be(wire, 4),
+        payload_len: read_u16_be(wire, 8),
+        crc16: read_u16_be(wire, 10),
+    };
+}
+
+test "packed header layout is exact 12 bytes with zero padding" {
+    assert(sizeof(PacketHeader) == 12);
+    assert(alignof(PacketHeader) == 1);
+    assert(offsetof(PacketHeader, seq) == 4);
+    assert(offsetof(PacketHeader, crc16) == 10);
+    assert(sizeof(Vec3i) == 12);
+}
+
+test "packet round-trip and CRC-16 integrity" {
+    let body = bytes_new();
+    let msg = "NOVA-PKT";
+    for i in 0..len(msg) { bytes_push(body, msg[i]); }
+    let crc = crc16_ccitt(body);
+    let hdr = PacketHeader {
+        magic: 0x4E56,
+        version: 1,
+        flags: 0x05,
+        seq: 4000000001,
+        payload_len: bytes_len(body) as u16,
+        crc16: crc,
+    };
+    let wire = encode_packet(hdr, body);
+    assert(bytes_len(wire) == 20);
+    let got = decode_header(wire);
+    assert(got.magic == 0x4E56);
+    assert(got.seq == 4000000001);
+    assert(got.crc16 == crc);
+}
+
+fn main() -> int {
+    println("PacketHeader sizeof=" + int_to_str(sizeof(PacketHeader)) + " align=" + int_to_str(alignof(PacketHeader)));
+    let h0 = heap_bytes();
+    let p = Vec3i { x: 10, y: -20, z: 30 };
+    let h1 = heap_bytes();
+    println("Vec3i exact alloc bytes=" + int_to_str(h1 - h0) + " sum=" + int_to_str((p.x + p.y + p.z) as int));
+
+    let body = bytes_new();
+    let msg = "hello binary wire!";
+    for i in 0..len(msg) { bytes_push(body, msg[i]); }
+    let crc = crc16_ccitt(body);
+    let hdr = PacketHeader {
+        magic: 0x4E56,
+        version: 2,
+        flags: 0x03,
+        seq: 100000007,
+        payload_len: bytes_len(body) as u16,
+        crc16: crc,
+    };
+    let wire = encode_packet(hdr, body);
+    let dec = decode_header(wire);
+    println("decoded magic=" + int_to_str(dec.magic as int) + " seq=" + int_to_str(dec.seq as int) + " len=" + int_to_str(dec.payload_len as int) + " crc=" + int_to_str(dec.crc16 as int));
+    return 0;
+}

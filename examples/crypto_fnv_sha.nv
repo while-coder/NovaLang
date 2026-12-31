@@ -1,0 +1,102 @@
+// Example 4: Fixed-Width Unsigned Hashing (FNV-1a 64-bit, SplitMix64) & Base64 Codec
+// Demonstrates: u8/u32/u64 unsigned arithmetic, bitwise shifts, uint_to_str, and bytes buffers.
+
+const B64_TABLE: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn fnv1a_64(s: str) -> u64 {
+    let h: u64 = 14695981039346656037;
+    let prime: u64 = 1099511628211;
+    for i in 0..len(s) {
+        h = h ^ ((s[i] & 0xFF) as u64);
+        h = h * prime;
+    }
+    return h;
+}
+
+fn splitmix64(x: u64) -> u64 {
+    let z: u64 = x + 11400714819323198485;
+    z = (z ^ (z >> 30)) * 13787848793156543929;
+    z = (z ^ (z >> 27)) * 10723151780598845931;
+    return z ^ (z >> 31);
+}
+
+fn b64_encode(src: str) -> str {
+    let n = len(src);
+    let out = bytes_new();
+    let i = 0;
+    while i < n {
+        let b0 = src[i] & 0xFF;
+        let b1 = 0;
+        let b2 = 0;
+        let rem = n - i;
+        if rem > 1 { b1 = src[i + 1] & 0xFF; }
+        if rem > 2 { b2 = src[i + 2] & 0xFF; }
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+
+        bytes_push(out, B64_TABLE[(triple >> 18) & 63]);
+        bytes_push(out, B64_TABLE[(triple >> 12) & 63]);
+        if rem > 1 { bytes_push(out, B64_TABLE[(triple >> 6) & 63]); } else { bytes_push(out, '='); }
+        if rem > 2 { bytes_push(out, B64_TABLE[triple & 63]); } else { bytes_push(out, '='); }
+        i += 3;
+    }
+    return bytes_to_str(out);
+}
+
+fn b64_val(c: int) -> int {
+    if c >= 'A' && c <= 'Z' { return c - 'A'; }
+    if c >= 'a' && c <= 'z' { return 26 + (c - 'a'); }
+    if c >= '0' && c <= '9' { return 52 + (c - '0'); }
+    if c == '+' { return 62; }
+    if c == '/' { return 63; }
+    return -1;
+}
+
+fn b64_decode(s: str) -> str {
+    let n = len(s);
+    let out = bytes_new();
+    let i = 0;
+    while i + 3 < n {
+        let v0 = b64_val(s[i]);
+        let v1 = b64_val(s[i + 1]);
+        let c2 = s[i + 2];
+        let c3 = s[i + 3];
+        let v2 = 0;
+        let v3 = 0;
+        if c2 != '=' { v2 = b64_val(c2); }
+        if c3 != '=' { v3 = b64_val(c3); }
+        let triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+        bytes_push(out, (triple >> 16) & 0xFF);
+        if c2 != '=' { bytes_push(out, (triple >> 8) & 0xFF); }
+        if c3 != '=' { bytes_push(out, triple & 0xFF); }
+        i += 4;
+    }
+    return bytes_to_str(out);
+}
+
+test "RFC 4648 Base64 vectors and round-trip" {
+    assert(b64_encode("") == "");
+    assert(b64_encode("f") == "Zg==");
+    assert(b64_encode("fo") == "Zm8=");
+    assert(b64_encode("foo") == "Zm9v");
+    assert(b64_encode("foobar") == "Zm9vYmFy");
+    assert(b64_decode("Zm9vYmFy") == "foobar");
+    assert(b64_decode(b64_encode("Nova 4+2 Dual-Track!")) == "Nova 4+2 Dual-Track!");
+}
+
+test "FNV-1a 64-bit known standard vector" {
+    // Standard FNV-1a 64-bit hash of "foobar" = 0x85944171F73967E8 = 9625390261332436968
+    assert(fnv1a_64("foobar") == 0x85944171F73967E8);
+}
+
+fn main() -> int {
+    let text = "NovaLang: self-hosting, arena-safe, portable .nvb";
+    let enc = b64_encode(text);
+    let dec = b64_decode(enc);
+    assert(dec == text, "base64 round-trip failed");
+    let h = fnv1a_64(text);
+    let r = splitmix64(h);
+    println("b64=" + enc);
+    println("fnv1a_64=" + uint_to_str(h));
+    println("splitmix64=" + uint_to_str(r));
+    return 0;
+}

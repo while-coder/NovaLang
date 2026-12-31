@@ -1,0 +1,59 @@
+// Example 7: Practical CLI Word/Line/Byte Counter (wc-like tool)
+// Usage:
+//   nova jit examples/cli_wordcount.nv -- README.md
+//   nova interp examples/cli_wordcount.nv --sandbox --allow-read examples -- examples/hello.nv
+//   nova aot examples/cli_wordcount.nv -o build/wc.exe && .\build\wc.exe README.md
+
+struct WcStats {
+    lines: int,
+    words: int,
+    byte_count: int,
+}
+
+fn is_ws(c: int) -> bool {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+fn count_text(s: str) -> WcStats {
+    let lines = 0;
+    let words = 0;
+    let in_word = false;
+    let n = len(s);
+    for i in 0..n {
+        let c = s[i];
+        if c == '\n' { lines += 1; }
+        if is_ws(c) {
+            in_word = false;
+        } else if !in_word {
+            in_word = true;
+            words += 1;
+        }
+    }
+    if n > 0 && s[n - 1] != '\n' {
+        lines += 1;
+    }
+    return WcStats { lines: lines, words: words, byte_count: n };
+}
+
+test "count_text handles words, newlines, and tabs" {
+    let st = count_text("hello world\nfrom\tnova lang\n");
+    assert(st.lines == 2);
+    assert(st.words == 5);
+    assert(st.byte_count == 27);
+}
+
+fn main() -> int {
+    let argv = args();
+    let target = "examples/hello.nv";
+    if len(argv) >= 2 {
+        target = argv[1];
+    }
+    if !file_exists(target) {
+        eprintln("file not found: " + target);
+        return 1;
+    }
+    let content = read_file(target);
+    let st = count_text(content);
+    println(target + ": lines=" + int_to_str(st.lines) + " words=" + int_to_str(st.words) + " bytes=" + int_to_str(st.byte_count));
+    return 0;
+}

@@ -1,0 +1,208 @@
+// Example 3: Pure-Nova Recursive-Descent JSON Validator & Key Extractor
+// Demonstrates: enum, struct, recursion, string parsing, flat-arena AST, and sandboxed tests.
+
+enum JsonKind {
+    Null,
+    Bool,
+    Number,
+    Str,
+    Array,
+    Object,
+}
+
+struct JsonVal {
+    kind: JsonKind,
+    int_val: int,
+    str_val: str,
+    keys: [str],
+    children: [int],
+}
+
+struct JsonParser {
+    src: str,
+    pos: int,
+    nodes: [JsonVal],
+    ok: bool,
+    err: str,
+}
+
+fn jp_fail(p: JsonParser, msg: str) -> int {
+    if p.ok {
+        p.ok = false;
+        p.err = msg + " at pos " + int_to_str(p.pos);
+    }
+    return -1;
+}
+
+fn jp_skip_ws(p: JsonParser) {
+    while p.pos < len(p.src) {
+        let c = p.src[p.pos];
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            p.pos += 1;
+        } else {
+            break;
+        }
+    }
+}
+
+fn jp_add(p: JsonParser, v: JsonVal) -> int {
+    let id = len(p.nodes);
+    push(p.nodes, v);
+    return id;
+}
+
+fn jp_parse_string_raw(p: JsonParser) -> str {
+    if p.pos >= len(p.src) || p.src[p.pos] != '"' {
+        jp_fail(p, "expected '\"'");
+        return "";
+    }
+    p.pos += 1;
+    let out = bytes_new();
+    while p.pos < len(p.src) {
+        let c = p.src[p.pos];
+        p.pos += 1;
+        if c == '"' {
+            return bytes_to_str(out);
+        }
+        if c == '\\' {
+            if p.pos >= len(p.src) {
+                jp_fail(p, "unterminated escape");
+                return "";
+            }
+            let e = p.src[p.pos];
+            p.pos += 1;
+            if e == 'n' { bytes_push(out, '\n'); }
+            else if e == 'r' { bytes_push(out, '\r'); }
+            else if e == 't' { bytes_push(out, '\t'); }
+            else { bytes_push(out, e); }
+        } else {
+            bytes_push(out, c);
+        }
+    }
+    jp_fail(p, "unterminated string");
+    return "";
+}
+
+fn jp_parse_value(p: JsonParser) -> int {
+    jp_skip_ws(p);
+    if !p.ok || p.pos >= len(p.src) { return jp_fail(p, "unexpected EOF"); }
+    let c = p.src[p.pos];
+
+    if c == '"' {
+        let s = jp_parse_string_raw(p);
+        return jp_add(p, JsonVal { kind: JsonKind::Str, int_val: 0, str_val: s, keys: [], children: [] });
+    }
+    if c == '{' {
+        p.pos += 1;
+        jp_skip_ws(p);
+        let keys: [str] = [];
+        let vals: [int] = [];
+        if p.pos < len(p.src) && p.src[p.pos] == '}' {
+            p.pos += 1;
+            return jp_add(p, JsonVal { kind: JsonKind::Object, int_val: 0, str_val: "", keys: keys, children: vals });
+        }
+        while p.ok {
+            jp_skip_ws(p);
+            let k = jp_parse_string_raw(p);
+            jp_skip_ws(p);
+            if p.pos >= len(p.src) || p.src[p.pos] != ':' { return jp_fail(p, "expected ':'"); }
+            p.pos += 1;
+            let vid = jp_parse_value(p);
+            if !p.ok { return -1; }
+            push(keys, k);
+            push(vals, vid);
+            jp_skip_ws(p);
+            if p.pos < len(p.src) && p.src[p.pos] == ',' { p.pos += 1; continue; }
+            if p.pos < len(p.src) && p.src[p.pos] == '}' { p.pos += 1; break; }
+            return jp_fail(p, "expected ',' or '}'");
+        }
+        return jp_add(p, JsonVal { kind: JsonKind::Object, int_val: 0, str_val: "", keys: keys, children: vals });
+    }
+    if c == '[' {
+        p.pos += 1;
+        jp_skip_ws(p);
+        let elems: [int] = [];
+        if p.pos < len(p.src) && p.src[p.pos] == ']' {
+            p.pos += 1;
+            return jp_add(p, JsonVal { kind: JsonKind::Array, int_val: 0, str_val: "", keys: [], children: elems });
+        }
+        while p.ok {
+            let vid = jp_parse_value(p);
+            if !p.ok { return -1; }
+            push(elems, vid);
+            jp_skip_ws(p);
+            if p.pos < len(p.src) && p.src[p.pos] == ',' { p.pos += 1; continue; }
+            if p.pos < len(p.src) && p.src[p.pos] == ']' { p.pos += 1; break; }
+            return jp_fail(p, "expected ',' or ']'");
+        }
+        return jp_add(p, JsonVal { kind: JsonKind::Array, int_val: 0, str_val: "", keys: [], children: elems });
+    }
+    if c == 't' && p.pos + 4 <= len(p.src) && str_slice(p.src, p.pos, p.pos + 4) == "true" {
+        p.pos += 4;
+        return jp_add(p, JsonVal { kind: JsonKind::Bool, int_val: 1, str_val: "", keys: [], children: [] });
+    }
+    if c == 'f' && p.pos + 5 <= len(p.src) && str_slice(p.src, p.pos, p.pos + 5) == "false" {
+        p.pos += 5;
+        return jp_add(p, JsonVal { kind: JsonKind::Bool, int_val: 0, str_val: "", keys: [], children: [] });
+    }
+    if c == 'n' && p.pos + 4 <= len(p.src) && str_slice(p.src, p.pos, p.pos + 4) == "null" {
+        p.pos += 4;
+        return jp_add(p, JsonVal { kind: JsonKind::Null, int_val: 0, str_val: "", keys: [], children: [] });
+    }
+    if c == '-' || (c >= '0' && c <= '9') {
+        let start = p.pos;
+        if c == '-' { p.pos += 1; }
+        let digits = 0;
+        while p.pos < len(p.src) && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
+            p.pos += 1;
+            digits += 1;
+        }
+        if digits == 0 { return jp_fail(p, "invalid number"); }
+        let num = str_to_int(str_slice(p.src, start, p.pos));
+        return jp_add(p, JsonVal { kind: JsonKind::Number, int_val: num, str_val: "", keys: [], children: [] });
+    }
+    return jp_fail(p, "unexpected token");
+}
+
+fn json_get_key(p: JsonParser, obj_id: int, key: str) -> int {
+    let v = p.nodes[obj_id];
+    if v.kind != JsonKind::Object { return -1; }
+    for i in 0..len(v.keys) {
+        if v.keys[i] == key { return v.children[i]; }
+    }
+    return -1;
+}
+
+test "parse nested JSON object and array" {
+    let doc = "{\"lang\":\"Nova\",\"self_hosted\":true,\"stages\":3,\"targets\":[\"win64\",\"linux\",\"freebsd\",\"c\",\"llvm\"]}";
+    let p = JsonParser { src: doc, pos: 0, nodes: [], ok: true, err: "" };
+    let root = jp_parse_value(p);
+    assert(p.ok && root >= 0);
+    let k_lang = json_get_key(p, root, "lang");
+    let k_stages = json_get_key(p, root, "stages");
+    let k_targets = json_get_key(p, root, "targets");
+    assert(p.nodes[k_lang].str_val == "Nova");
+    assert(p.nodes[k_stages].int_val == 3);
+    assert(len(p.nodes[k_targets].children) == 5);
+}
+
+test "reject malformed JSON" {
+    let p = JsonParser { src: "{\"a\": [1, 2, ]}", pos: 0, nodes: [], ok: true, err: "" };
+    jp_parse_value(p);
+    assert(!p.ok);
+}
+
+fn main() -> int {
+    let doc = "{\"name\":\"NovaLang\",\"version\":6,\"features\":[\"aot\",\"jit\",\"interp\",\"nvb\",\"arena\"],\"meta\":{\"zero_gc\":true,\"header_bytes\":0}}";
+    let p = JsonParser { src: doc, pos: 0, nodes: [], ok: true, err: "" };
+    let root = jp_parse_value(p);
+    assert(p.ok, p.err);
+
+    let name = p.nodes[json_get_key(p, root, "name")].str_val;
+    let ver = p.nodes[json_get_key(p, root, "version")].int_val;
+    let feats = p.nodes[json_get_key(p, root, "features")].children;
+    let meta = json_get_key(p, root, "meta");
+    let zero_gc = p.nodes[json_get_key(p, meta, "zero_gc")].int_val;
+    println("parsed name=" + name + " version=" + int_to_str(ver) + " features=" + int_to_str(len(feats)) + " zero_gc=" + int_to_str(zero_gc));
+    return 0;
+}
