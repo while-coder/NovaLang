@@ -1,0 +1,138 @@
+// Example 8: Zero-Overhead `impl` Methods & Associated Functions (Structs & Enums)
+// Demonstrates: `impl Type { fn new(...) -> Self; fn method(self, ...) }`,
+//               method chaining, multiple `impl` blocks, `enum` methods,
+//               UFCS `Type::method(obj, ...)`, zero object header, and escape-safe arena use.
+
+struct Vec2 {
+    x: i32,
+    y: i32,
+}
+
+impl Vec2 {
+    fn new(x: i32, y: i32) -> Self {
+        return Self { x: x, y: y };
+    }
+
+    fn zero() -> Self {
+        return Self::new(0, 0);
+    }
+
+    fn clone(self) -> Self {
+        return Self { x: self.x, y: self.y };
+    }
+
+    fn translate(self, dx: i32, dy: i32) -> Self {
+        self.x += dx;
+        self.y += dy;
+        return self;
+    }
+
+    fn norm_sq(self) -> int {
+        let x = self.x as int;
+        let y = self.y as int;
+        return x * x + y * y;
+    }
+}
+
+// Multiple `impl` blocks for the same type are supported!
+impl Vec2 {
+    fn dot(self, other: Vec2) -> int {
+        return (self.x as int) * (other.x as int) + (self.y as int) * (other.y as int);
+    }
+}
+
+enum Direction {
+    North,
+    East,
+    South,
+    West,
+}
+
+impl Direction {
+    fn default() -> Self {
+        return Direction::North;
+    }
+
+    fn turn_right(self) -> Self {
+        match self {
+            Direction::North => { return Direction::East; }
+            Direction::East  => { return Direction::South; }
+            Direction::South => { return Direction::West; }
+            _                => { return Direction::North; }
+        }
+    }
+
+    fn delta(self) -> Vec2 {
+        match self {
+            Direction::North => { return Vec2::new(0, 1); }
+            Direction::East  => { return Vec2::new(1, 0); }
+            Direction::South => { return Vec2::new(0, -1); }
+            _                => { return Vec2::new(-1, 0); }
+        }
+    }
+}
+
+struct Counter {
+    name: str,
+    count: int,
+}
+
+impl Counter {
+    fn new(name: str) -> Self {
+        return Self { name: name, count: 0 };
+    }
+
+    fn inc(self, n: int) {
+        self.count += n;
+    }
+
+    fn summary(self) -> str {
+        return self.name + "=" + int_to_str(self.count);
+    }
+}
+
+test "struct impl methods, chaining, UFCS, and zero object header" {
+    assert(sizeof(Vec2) == 8);
+    let h0 = heap_bytes();
+    let p = Vec2::new(3, 4);
+    let h1 = heap_bytes();
+    assert(h1 - h0 == 8);
+    assert(p.norm_sq() == 25);
+    assert(Vec2::norm_sq(p) == 25);
+
+    let moved = p.clone().translate(3, 4);
+    assert(p.x == 3 && p.y == 4);
+    assert(moved.x == 6 && moved.y == 8);
+    assert(moved.norm_sq() == 100);
+    assert(p.dot(moved) == 50);
+}
+
+test "enum impl methods and read-only method call inside arena" {
+    let d = Direction::default().turn_right().turn_right();
+    assert(d == Direction::South);
+    let step = d.delta();
+    assert(step.x == 0 && step.y == -1);
+
+    // Calling read-only method on outer struct inside arena {} is safe & reclaims temporaries!
+    let l0 = live_bytes();
+    let out_norm = 0;
+    arena {
+        let tmp = Vec2::zero().translate(5, 12);
+        out_norm = tmp.norm_sq() + step.norm_sq();
+    }
+    assert(out_norm == 170);
+    assert(live_bytes() == l0);
+}
+
+fn main() -> int {
+    let p = Vec2::new(3, 4);
+    let q = p.clone().translate(2, -1);
+    let d = Direction::default().turn_right();
+    let dv = d.delta();
+
+    let c = Counter::new("steps");
+    c.inc(p.norm_sq());
+    c.inc(q.dot(dv));
+    println("p_norm_sq=" + int_to_str(p.norm_sq()) + " q_norm_sq=" + int_to_str(q.norm_sq()) + " " + c.summary());
+    return 0;
+}

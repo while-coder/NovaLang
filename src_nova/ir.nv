@@ -709,6 +709,21 @@ fn lower_expr(l: Lowerer, expr_id: int) {
     }
     if e.kind == ExprKind::Call {
         let callee = l.prog.exprs[e.left];
+        if callee.kind == ExprKind::Field {
+            lower_expr(l, callee.left);
+            for i in 0..len(e.args) {
+                lower_expr(l, e.args[i]);
+            }
+            l_emit(l, OpCode::Call, e.int_val, len(e.args) + 1);
+            return;
+        }
+        if callee.kind == ExprKind::EnumVariant {
+            for i in 0..len(e.args) {
+                lower_expr(l, e.args[i]);
+            }
+            l_emit(l, OpCode::Call, e.int_val, len(e.args));
+            return;
+        }
         let fname = callee.str_val;
         for i in 0..len(e.args) {
             lower_expr(l, e.args[i]);

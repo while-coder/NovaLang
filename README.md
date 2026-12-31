@@ -54,14 +54,16 @@ Every example below runs identically via `interp`, `jit`, `aot`, and packed `.nv
 | `examples/algorithms.nv` | QuickSort, Binary Search, Graph BFS shortest path, and 0/1 Knapsack DP |
 | `examples/mini_vm.nv` | Mini arithmetic expression compiler + stack bytecode VM written in ~130 lines of Nova |
 | `examples/cli_wordcount.nv` | Practical `wc`-style line/word/byte CLI tool (works standalone or under `--sandbox --allow-read`) |
+| `examples/impl_methods.nv` | Zero-overhead `impl` methods & associated functions (`Self`, chaining, `enum` methods, UFCS, zero header) |
 
 ## Verified Results
 
-- **8-Way Bit-Identical Pure Nova Self-Hosting Fixpoint** (`379,392` bytes, `9041A83763B7CC21FF683D9B01906F09F086494CCB2D0AEC822101817476BEA9`):
+- **8-Way Bit-Identical Pure Nova Self-Hosting Fixpoint** (`386,560` bytes, `7C84C4656255F721D60082439EBFE5C0118E9D9A22ABBB1FAC19EE67464135CB`):
   `bootstrap/nova.exe == stage1 == stage2 == stage3 == stage_meta_jit == stage_from_c == stage_aot_nvb == stage_jit_nvb`.
-- **Automatic Memory Reclamation & Escape Safety**:
+- **Zero-Overhead `impl` Methods & Escape Safety**:
+  - `impl Type { fn new(...) -> Self; fn method(self, ...) }` works for both `struct` and `enum` with zero object header (`sizeof(Vec2) == 8`), method chaining, UFCS (`Vec2::norm_sq(p)`), and full `E_ESCAPE` protection on mutating method calls inside `arena {}`.
   - `tests/arena_memory.nv` 100% identical across `interp`, `jit`, `aot`, and `--target c` (`live_delta=0` on auto-reclaimed functions, `arena {}` loops with `break`/`continue`, nested early `return`, and slab recycling).
   - Multi-slab OS reclamation stress (`59 MB` cumulative across 15 calls) frees OS slabs cleanly via `VirtualFree`/`munmap`/`free` with `live_delta=0`.
   - `1,000` allocating requests (`> 200 KB` cumulative) succeed inside an **8 KB** `--sandbox --mem-limit 8192` ceiling.
-  - All 7 compile-time `E_ESCAPE` dangling-pointer patterns (direct & indirect via mutating callees) statically rejected.
+  - All 8 compile-time `E_ESCAPE` dangling-pointer patterns (direct, indirect via mutating callees, and mutating `impl` methods) statically rejected.
 - **Differential Fuzzing & Cross-Target Determinism**: `40/40` randomized programs 100% identical across 4 engines; all 42 runtime slots verified on Windows PE64, Linux/FreeBSD ELF64, C99, and LLVM IR (`nova.ll`: `124,761` lines, `266` funcs).

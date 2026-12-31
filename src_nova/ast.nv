@@ -165,6 +165,8 @@ struct FnDecl {
     body: int,
     file: str,
     line: int,
+    is_method: bool,
+    impl_type: str,
 }
 
 struct TestDecl {

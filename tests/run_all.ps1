@@ -191,7 +191,8 @@ $escCases = @(
     @{ name = "esc_return";   code = 'fn bad() -> str { arena { return "a" + "b"; } } fn main() { println(bad()); }' },
     @{ name = "esc_push";     code = 'fn main() { let a = [1]; arena { push(a, 2); } println_int(len(a)); }' },
     @{ name = "esc_set_args"; code = 'fn main() { arena { set_args(["x"]); } }' },
-    @{ name = "esc_indirect"; code = 'struct Box { s: str } fn stash(b: Box, v: str) { b.s = v; } fn main() { let b = Box { s: "a" }; arena { stash(b, "x" + "y"); } println(b.s); }' }
+    @{ name = "esc_indirect"; code = 'struct Box { s: str } fn stash(b: Box, v: str) { b.s = v; } fn main() { let b = Box { s: "a" }; arena { stash(b, "x" + "y"); } println(b.s); }' },
+    @{ name = "esc_method";   code = 'struct Box { s: str } impl Box { fn set_s(self, v: str) { self.s = v; } } fn main() { let b = Box { s: "a" }; arena { b.set_s("x" + "y"); } println(b.s); }' }
 )
 foreach ($tc in $escCases) {
     $tmp = "build\esc_$($tc.name).nv"
@@ -243,6 +244,24 @@ $sbrOut = (& $stage2 interp build\sb_reclaim.nv --sandbox --mem-limit 8192) -joi
 if ($LASTEXITCODE -ne 0 -or $sbrOut -ne "sandbox_8kb=ok sum=1507390") { throw "Sandbox 8KB reclaim failed: $sbrOut" }
 Write-Host "  $sbrOut"
 Write-Host "PASS: Auto-reclaimed functions, arena {}, multi-slab OS VirtualFree & 8KB sandbox quota reclaim verified!"
+
+Write-Host "`n=== 7c. Zero-Overhead impl Methods & Associated Functions Parity ==="
+$im_i = (& $stage2 interp examples\impl_methods.nv) -join "`n"
+$im_j = (& $stage2 jit    examples\impl_methods.nv) -join "`n"
+& $stage2 aot examples\impl_methods.nv -o build\impl_aot.exe
+$im_a = (& .\build\impl_aot.exe) -join "`n"
+& $stage2 aot examples\impl_methods.nv --target c -o build\impl_c.c
+cmd /c "call `"$vcvars`" >nul && cl /nologo /O2 /W3 /Fo:build\ /Fe:build\impl_c.exe build\impl_c.c >nul"
+$im_c = (& .\build\impl_c.exe) -join "`n"
+if ($im_i -ne $im_j -or $im_i -ne $im_a -or $im_i -ne $im_c) {
+    throw "impl_methods parity mismatch across Interp/JIT/AOT/C99!"
+}
+& $stage2 test examples\impl_methods.nv --sandbox --json-diag | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "impl_methods sandbox tests failed!" }
+& $stage2 test examples\impl_methods.nv --jit | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "impl_methods jit tests failed!" }
+Write-Host "  $im_a"
+Write-Host "PASS: impl methods (struct & enum, Self, chaining, UFCS, zero header) verified across all backends!"
 
 Write-Host "`n=== 8. AI-Native Sandbox, Quotas, Safety Guards, Inline Tests & JSON Diag ==="
 $tj2 = (& $stage2 test tests\inline_tests.nv --sandbox --fuel 50000 --mem-limit 65536 --json-diag) -join ""

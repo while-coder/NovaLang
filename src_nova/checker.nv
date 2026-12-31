@@ -71,6 +71,7 @@ struct CheckedFn {
     param_names: [str],
     param_types: [int],
     ret_type: int,
+    is_method: bool,
     auto_arena: bool,
     allocates: bool,
     calls_global_escape: bool,
@@ -447,6 +448,11 @@ fn check(prog: Program) -> CheckedInfo {
     // Pass 2c: Function signatures
     for i in 0..len(prog.funcs) {
         let fd = prog.funcs[i];
+        if len(fd.impl_type) > 0 {
+            if find_struct(c.info, fd.impl_type) < 0 && find_enum(c.info, fd.impl_type) < 0 {
+                c_err(fd.file, fd.line, "impl target type '" + fd.impl_type + "' not found");
+            }
+        }
         if find_fn(c.info, fd.name) >= 0 {
             c_err(fd.file, fd.line, "duplicate function '" + fd.name + "'");
         }
@@ -482,6 +488,7 @@ fn check(prog: Program) -> CheckedInfo {
             param_names: pnames,
             param_types: ptypes,
             ret_type: rty,
+            is_method: fd.is_method,
             auto_arena: false,
             allocates: false,
             calls_global_escape: false,
@@ -566,8 +573,17 @@ fn scan_expr_effects(c: Checker, expr_id: int, sc: FnScan) {
     }
     if e.kind == ExprKind::Call {
         let callee = c.prog.exprs[e.left];
-        let fname = callee.str_val;
         for i in 0..len(e.args) { scan_expr_effects(c, e.args[i], sc); }
+        if callee.kind == ExprKind::Field {
+            scan_expr_effects(c, callee.left, sc);
+            if e.int_val >= 0 { push(sc.callees, e.int_val); }
+            return;
+        }
+        if callee.kind == ExprKind::EnumVariant {
+            if e.int_val >= 0 { push(sc.callees, e.int_val); }
+            return;
+        }
+        let fname = callee.str_val;
         if is_builtin(fname) {
             if fname == "set_args" || fname == "jit_exec" {
                 sc.calls_global_escape = true;
@@ -1125,27 +1141,84 @@ fn check_expr(c: Checker, expr_id: int, expected_ty: int) -> int {
         }
     } else if e.kind == ExprKind::Call {
         let callee = c.prog.exprs[e.left];
-        if callee.kind != ExprKind::Ident { c_err(e.file, e.line, "callee must be a function name"); }
-        let fname = callee.str_val;
-        if is_builtin(fname) {
-            ty = check_builtin_call(c, fname, e.args, e.file, e.line);
-        } else {
-            let fid = find_fn(c.info, fname);
-            if fid < 0 { c_err(e.file, e.line, "undefined function '" + fname + "'"); }
+        if callee.kind == ExprKind::Field {
+            // Method call: obj.method(args...) -> Type::method(obj, args...)
+            let recv_ty = check_expr(c, callee.left, -1);
+            let tname = type_name(c.info, recv_ty);
+            let full_name = tname + "::" + callee.str_val;
+            let fid = find_fn(c.info, full_name);
+            if fid < 0 || !c.info.funcs[fid].is_method {
+                c_err(e.file, e.line, "type '" + tname + "' has no method '" + callee.str_val + "'");
+            }
+            let fdef = c.info.funcs[fid];
+            if len(e.args) + 1 != len(fdef.param_types) {
+                c_err(e.file, e.line, "method '" + full_name + "' wrong argument count");
+            }
+            if recv_ty != fdef.param_types[0] {
+                c_err(e.file, e.line, "method '" + full_name + "' receiver type mismatch");
+            }
+            if c.arena_depth > 0 && is_mutable_container(c.info, recv_ty) && expr_arena_depth(c, callee.left) < c.arena_depth {
+                push(c.arena_calls, ArenaCallRecord { callee_id: fid, file: e.file, line: e.line, fn_name: full_name });
+            }
+            for i in 0..len(e.args) {
+                let pty = fdef.param_types[i + 1];
+                let aty = check_expr(c, e.args[i], pty);
+                if aty != pty {
+                    c_err(e.file, e.line, "arg type mismatch in call to '" + full_name + "'");
+                }
+                if c.arena_depth > 0 && is_mutable_container(c.info, pty) && expr_arena_depth(c, e.args[i]) < c.arena_depth {
+                    push(c.arena_calls, ArenaCallRecord { callee_id: fid, file: e.file, line: e.line, fn_name: full_name });
+                }
+            }
+            e.int_val = fid;
+            ty = fdef.ret_type;
+        } else if callee.kind == ExprKind::EnumVariant {
+            // Associated function call: Type::func(args...)
+            let full_name = callee.str_val + "::" + callee.str_val2;
+            let fid = find_fn(c.info, full_name);
+            if fid < 0 {
+                c_err(e.file, e.line, "undefined associated function '" + full_name + "'");
+            }
             let fdef = c.info.funcs[fid];
             if len(e.args) != len(fdef.param_types) {
-                c_err(e.file, e.line, "function '" + fname + "' wrong argument count");
+                c_err(e.file, e.line, "function '" + full_name + "' wrong argument count");
             }
             for i in 0..len(fdef.param_types) {
                 let aty = check_expr(c, e.args[i], fdef.param_types[i]);
                 if aty != fdef.param_types[i] {
-                    c_err(e.file, e.line, "arg type mismatch in call to '" + fname + "'");
+                    c_err(e.file, e.line, "arg type mismatch in call to '" + full_name + "'");
                 }
                 if c.arena_depth > 0 && is_mutable_container(c.info, fdef.param_types[i]) && expr_arena_depth(c, e.args[i]) < c.arena_depth {
-                    push(c.arena_calls, ArenaCallRecord { callee_id: fid, file: e.file, line: e.line, fn_name: fname });
+                    push(c.arena_calls, ArenaCallRecord { callee_id: fid, file: e.file, line: e.line, fn_name: full_name });
                 }
             }
+            e.int_val = fid;
             ty = fdef.ret_type;
+        } else if callee.kind == ExprKind::Ident {
+            let fname = callee.str_val;
+            if is_builtin(fname) {
+                ty = check_builtin_call(c, fname, e.args, e.file, e.line);
+            } else {
+                let fid = find_fn(c.info, fname);
+                if fid < 0 { c_err(e.file, e.line, "undefined function '" + fname + "'"); }
+                let fdef = c.info.funcs[fid];
+                if len(e.args) != len(fdef.param_types) {
+                    c_err(e.file, e.line, "function '" + fname + "' wrong argument count");
+                }
+                for i in 0..len(fdef.param_types) {
+                    let aty = check_expr(c, e.args[i], fdef.param_types[i]);
+                    if aty != fdef.param_types[i] {
+                        c_err(e.file, e.line, "arg type mismatch in call to '" + fname + "'");
+                    }
+                    if c.arena_depth > 0 && is_mutable_container(c.info, fdef.param_types[i]) && expr_arena_depth(c, e.args[i]) < c.arena_depth {
+                        push(c.arena_calls, ArenaCallRecord { callee_id: fid, file: e.file, line: e.line, fn_name: fname });
+                    }
+                }
+                e.int_val = fid;
+                ty = fdef.ret_type;
+            }
+        } else {
+            c_err(e.file, e.line, "callee must be a function or method");
         }
     } else if e.kind == ExprKind::Index {
         let arr_ty = check_expr(c, e.left, -1);

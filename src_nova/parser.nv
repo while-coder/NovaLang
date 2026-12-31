@@ -67,6 +67,7 @@ struct Parser {
     file: str,
     prog: Program,
     imports: [str],
+    cur_impl_type: str,
 }
 
 fn p_cur(p: Parser) -> Token {
@@ -149,6 +150,7 @@ fn load_file_recursive(path: str, prog: Program, loaded: [str]) {
         file: path,
         prog: prog,
         imports: [],
+        cur_impl_type: "",
     };
     parse_file(p);
     let base_dir = dir_of(path);
@@ -176,7 +178,9 @@ fn parse_file(p: Parser) {
             p_advance(p);
             push(p.prog.structs, parse_struct(p, true));
         } else if k == TokenKind::KwFn {
-            push(p.prog.funcs, parse_fn(p));
+            push(p.prog.funcs, parse_fn(p, ""));
+        } else if k == TokenKind::Ident && p_cur(p).text == "impl" && p_peek(p, 1).kind == TokenKind::Ident {
+            parse_impl(p);
         } else if k == TokenKind::Ident && p_cur(p).text == "test" && p_peek(p, 1).kind == TokenKind::StrLit {
             push(p.prog.tests, parse_test(p));
         } else {
@@ -248,15 +252,39 @@ fn parse_struct(p: Parser, is_packed: bool) -> StructDecl {
     };
 }
 
-fn parse_fn(p: Parser) -> FnDecl {
+fn parse_impl(p: Parser) {
+    p_advance(p); // eat 'impl'
+    let tname = p_expect(p, TokenKind::Ident, "type name after 'impl'");
+    p_expect(p, TokenKind::LBrace, "'{'");
+    let prev_impl = p.cur_impl_type;
+    p.cur_impl_type = tname.text;
+    while !p_check(p, TokenKind::RBrace) && !p_check(p, TokenKind::Eof) {
+        push(p.prog.funcs, parse_fn(p, tname.text));
+    }
+    p.cur_impl_type = prev_impl;
+    p_expect(p, TokenKind::RBrace, "'}'");
+}
+
+fn parse_fn(p: Parser, impl_type: str) -> FnDecl {
     let kw = p_expect(p, TokenKind::KwFn, "'fn'");
     let name = p_expect(p, TokenKind::Ident, "function name");
     p_expect(p, TokenKind::LParen, "'('");
     let params: [ParamDecl] = [];
+    let is_method = false;
     while !p_check(p, TokenKind::RParen) && !p_check(p, TokenKind::Eof) {
         let pname = p_expect(p, TokenKind::Ident, "parameter name");
-        p_expect(p, TokenKind::Colon, "':'");
-        let pty = parse_type(p);
+        let pty = -1;
+        if len(params) == 0 && len(impl_type) > 0 && pname.text == "self" {
+            is_method = true;
+            if p_eat(p, TokenKind::Colon) {
+                pty = parse_type(p);
+            } else {
+                pty = add_type(p.prog, TypeNode { kind: TypeKind::Named, name: impl_type, elem: -1 });
+            }
+        } else {
+            p_expect(p, TokenKind::Colon, "':'");
+            pty = parse_type(p);
+        }
         push(params, ParamDecl { name: pname.text, type_node: pty });
         if !p_eat(p, TokenKind::Comma) {
             break;
@@ -268,13 +296,19 @@ fn parse_fn(p: Parser) -> FnDecl {
         ret_type = parse_type(p);
     }
     let body = parse_block(p);
+    let full_name = name.text;
+    if len(impl_type) > 0 {
+        full_name = impl_type + "::" + name.text;
+    }
     return FnDecl {
-        name: name.text,
+        name: full_name,
         params: params,
         ret_type: ret_type,
         body: body,
         file: p.file,
         line: kw.line,
+        is_method: is_method,
+        impl_type: impl_type,
     };
 }
 
@@ -291,6 +325,7 @@ fn parse_type(p: Parser) -> int {
     let tok = p_expect(p, TokenKind::Ident, "type name");
     let kind = TypeKind::Named;
     let tname = tok.text;
+    if tname == "Self" && len(p.cur_impl_type) > 0 { tname = p.cur_impl_type; }
     if tname == "int" || tname == "i64" { kind = TypeKind::Int; tname = ""; }
     else if tname == "bool" { kind = TypeKind::Bool; tname = ""; }
     else if tname == "str" { kind = TypeKind::Str; tname = ""; }
@@ -799,11 +834,15 @@ fn parse_primary(p: Parser, allow_struct: bool) -> int {
             e.str_val2 = fname.text;
             return add_expr(p.prog, e);
         }
+        let ident_name = tok.text;
+        if ident_name == "Self" && len(p.cur_impl_type) > 0 {
+            ident_name = p.cur_impl_type;
+        }
         if p_check(p, TokenKind::ColonColon) {
             p_advance(p);
-            let variant = p_expect(p, TokenKind::Ident, "enum variant");
+            let variant = p_expect(p, TokenKind::Ident, "member or enum variant");
             let e = make_expr(ExprKind::EnumVariant, p.file, tok.line, tok.col);
-            e.str_val = tok.text;
+            e.str_val = ident_name;
             e.str_val2 = variant.text;
             return add_expr(p.prog, e);
         }
@@ -827,7 +866,7 @@ fn parse_primary(p: Parser, allow_struct: bool) -> int {
                 }
                 p_expect(p, TokenKind::RBrace, "'}'");
                 let e = make_expr(ExprKind::StructLit, p.file, tok.line, tok.col);
-                e.str_val = tok.text;
+                e.str_val = ident_name;
                 e.field_names = fnames;
                 e.args = fvals;
                 return add_expr(p.prog, e);
