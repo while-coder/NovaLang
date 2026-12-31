@@ -1,0 +1,165 @@
+// Example 9: Long-Lived Memory Ownership, Mid-Program Release, and List ([T]) Lifecycles
+// Demonstrates:
+//   1. Long-lived List<[Entity]> + 2MB asset buffer held across functions & frames,
+//      then completely freed mid-program back to OS when a level/session/cache ends.
+//   2. Nested per-frame `arena {}` reclaiming frame temps WITHOUT touching the long-lived List.
+//   3. Automatic List ([int] / [str]) reclamation on return from non-escaping functions (no `arena {}` needed).
+//   4. Permanent reusable List ([int]) cleared via `pop` loop with ZERO new allocations on reuse.
+
+struct Entity {
+    id: i32,
+    hp: i32,
+    name: str,
+}
+
+impl Entity {
+    fn new(id: i32, hp: i32, name: str) -> Self {
+        return Self { id: id, hp: hp, name: name };
+    }
+}
+
+// Read-only query on a long-lived List (safe to call from inside nested per-frame arenas!)
+fn total_hp(list: [Entity]) -> int {
+    let s = 0;
+    for i in 0..len(list) {
+        s += list[i].hp as int;
+    }
+    return s;
+}
+
+// Mutate primitive fields of a long-lived List (no new heap pointers stored -> safe!)
+fn damage_all(list: [Entity], dmg: i32) {
+    for i in 0..len(list) {
+        list[i].hp -= dmg;
+    }
+}
+
+// Pattern 2: Large local List ([int]) + strings inside a non-escaping function
+// -> Compiler AUTOMATICALLY frees the entire List and all grown backing buffers on return!
+fn analyze_temp_list(n: int) -> int {
+    let nums: [int] = [];
+    for i in 0..n {
+        push(nums, i * 3 + 1);
+    }
+    let tag = "count=" + int_to_str(len(nums));
+    return nums[n - 1] + len(tag);
+}
+
+// Pattern 1: Long-lived Session / Game Level / Cache Generation
+// Holds a List<[Entity]> + large asset buffer across 200 frames, then releases 100% on exit!
+fn run_level(level_id: int) -> int {
+    let level_score = 0;
+
+    arena {
+        let before_load = live_bytes();
+
+        // A. Allocate long-lived List of 300 Entity structs (each with its own heap string)
+        let entities: [Entity] = [];
+        for i in 0..300 {
+            let ename = "L" + int_to_str(level_id) + "_mob_" + int_to_str(i);
+            push(entities, Entity::new(i as i32, (100 + (i % 50)) as i32, ename));
+        }
+
+        // B. Allocate a large 1.2 MB asset buffer (forces a separate >1 MB OS slab!)
+        let map_data = bytes_new();
+        for i in 0..60000 {
+            bytes_push(map_data, (level_id + i) & 255);
+        }
+
+        let peak_level_live = live_bytes() - before_load;
+
+        // C. Hold `entities` & `map_data` alive across 200 frames!
+        //    Each frame uses an INNER arena for temporary logs/strings -> reclaimed every frame!
+        let frame_base_live = live_bytes();
+        for frame in 0..200 {
+            damage_all(entities, 1);
+            arena {
+                // Temporary per-frame strings & list (freed immediately at end of each frame)
+                let log_line = "frame=" + int_to_str(frame) + " hp=" + int_to_str(total_hp(entities));
+                let scratch = [frame, len(log_line), bytes_len(map_data)];
+                level_score += scratch[1];
+            }
+        }
+        // Verify inner per-frame arenas never leaked into the level's long-lived memory!
+        assert(live_bytes() == frame_base_live, "per-frame arena leaked into level arena!");
+
+        println("  [Level " + int_to_str(level_id) + "] held_live_bytes=" + int_to_str(peak_level_live) + " entities=" + int_to_str(len(entities)) + " end_hp=" + int_to_str(total_hp(entities)));
+    }
+    // <--- Exiting `arena {}` releases the ENTIRE List<[Entity]>, all 300 strings, and the asset buffer!
+
+    return level_score;
+}
+
+test "long-lived List<[Entity]> released completely after session/level arena exits" {
+    let base = live_bytes();
+    let s1 = run_level(1);
+    let after1 = live_bytes();
+    let s2 = run_level(2);
+    let after2 = live_bytes();
+    assert(s1 > 0 && s2 > 0);
+    assert(after1 == base, "Level 1 memory not fully released!");
+    assert(after2 == base, "Level 2 memory not fully released!");
+}
+
+test "non-escaping function automatically frees large List<[int]>" {
+    let base = live_bytes();
+    let r = analyze_temp_list(10000);
+    assert(r == 30009);
+    assert(live_bytes() == base, "local List was not auto-freed on return!");
+}
+
+test "permanent reusable List reuses capacity with zero new allocations" {
+    let pool: [int] = [];
+    for i in 0..1000 { push(pool, i); }
+
+    let h_before = heap_bytes();
+    let l_before = live_bytes();
+    for round in 0..10 {
+        while len(pool) > 0 {
+            pop(pool);
+        }
+        for i in 0..1000 {
+            push(pool, i + round);
+        }
+    }
+    assert(len(pool) == 1000);
+    assert(heap_bytes() == h_before, "reused List unexpectedly reallocated!");
+    assert(live_bytes() == l_before, "reused List live_bytes changed!");
+}
+
+fn main() -> int {
+    println("=== 1. Long-Lived Level/Session Memory Held Across 200 Frames, Then Freed ===");
+    let base = live_bytes();
+    let h0 = heap_bytes();
+    for lvl in 1..4 {
+        let before_lvl = live_bytes();
+        let score = run_level(lvl);
+        let after_lvl = live_bytes();
+        assert(after_lvl == before_lvl, "level memory leaked!");
+        // Wrap formatting strings in arena {} so even the status log leaves 0 live bytes!
+        arena {
+            println("  -> After Level " + int_to_str(lvl) + " unloaded: live_delta=" + int_to_str(after_lvl - before_lvl) + " (score=" + int_to_str(score) + ")");
+        }
+    }
+    assert(live_bytes() == base, "loop leaked live bytes!");
+
+    println("=== 2. Function-Local Large List Auto-Freed (No `arena {}` Written) ===");
+    let l2 = live_bytes();
+    let ans = analyze_temp_list(50000);
+    let d2 = live_bytes() - l2;
+    assert(d2 == 0, "local List was not auto-freed!");
+    println("  analyze_temp_list(50000)=" + int_to_str(ans) + " live_delta=" + int_to_str(d2));
+
+    println("=== 3. Permanent Process-Lifetime List Cleared & Reused (Zero Realloc) ===");
+    let pool: [int] = [];
+    for i in 0..2000 { push(pool, i); }
+    let hb = heap_bytes();
+    for r in 0..20 {
+        while len(pool) > 0 { pop(pool); }
+        for i in 0..2000 { push(pool, i * 2 + r); }
+    }
+    let reuse_delta = heap_bytes() - hb;
+    assert(reuse_delta == 0, "reusable List unexpectedly reallocated!");
+    println("  20 rounds x 2000 pushes new_alloc_bytes=" + int_to_str(reuse_delta) + " total_cumulative_bytes=" + int_to_str(heap_bytes() - h0));
+    return 0;
+}

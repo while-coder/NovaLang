@@ -55,6 +55,7 @@ Every example below runs identically via `interp`, `jit`, `aot`, and packed `.nv
 | `examples/mini_vm.nv` | Mini arithmetic expression compiler + stack bytecode VM written in ~130 lines of Nova |
 | `examples/cli_wordcount.nv` | Practical `wc`-style line/word/byte CLI tool (works standalone or under `--sandbox --allow-read`) |
 | `examples/impl_methods.nv` | Zero-overhead `impl` methods & associated functions (`Self`, chaining, `enum` methods, UFCS, zero header) |
+| `examples/memory_lifecycle.nv` | Long-lived `List<[Entity]>` held across 200 frames & freed mid-program, auto-freed local `List`, and zero-realloc reusable `List` pool |
 
 ## Verified Results
 
