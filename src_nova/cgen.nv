@@ -135,29 +135,40 @@ fn emit_c99_runtime(b: bytes) {
     cb_line(b, "typedef struct { int64_t len; int64_t cap; int64_t* data; } NvVec;");
     cb_line(b, "typedef struct { int64_t len; int64_t cap; uint8_t* data; } NvBytes;");
     cb_line(b, "");
+    cb_line(b, "typedef struct NvSlab { struct NvSlab* prev; uint8_t* end; int64_t size; } NvSlab;");
+    cb_line(b, "typedef struct { NvSlab* slab; uint8_t* cur; uint8_t* end; int64_t live; } NvArenaMark;");
+    cb_line(b, "");
+    cb_line(b, "static NvSlab* g_slab = NULL;");
     cb_line(b, "static uint8_t* g_bump_cur = NULL;");
     cb_line(b, "static uint8_t* g_bump_end = NULL;");
     cb_line(b, "static int64_t g_heap_bytes = 0;");
+    cb_line(b, "static int64_t g_live_bytes = 0;");
+    cb_line(b, "static NvArenaMark* g_marks = NULL;");
+    cb_line(b, "static int64_t g_mark_sp = 0;");
+    cb_line(b, "static int64_t g_mark_cap = 0;");
     cb_line(b, "static int64_t g_args = 0;");
-    cb_line(b, "static void* g_rt_table[39];");
+    cb_line(b, "static void* g_rt_table[42];");
     cb_line(b, "");
-    // 0: RT_ALLOC (zero-header 1MB bump-pointer pool)
+    // 0: RT_ALLOC (zero-header linked-slab 1MB bump arena)
     cb_line(b, "static int64_t nv_rt_0(int64_t size) {");
     cb_line(b, "    if (size < 1) size = 1;");
     cb_line(b, "    g_heap_bytes += size;");
-    cb_line(b, "    if (size > 65536) {");
-    cb_line(b, "        void* p = calloc(1, (size_t)size);");
-    cb_line(b, "        if (!p) exit(1);");
-    cb_line(b, "        return (int64_t)(uintptr_t)p;");
+    cb_line(b, "    g_live_bytes += size;");
+    cb_line(b, "    if (g_bump_cur && g_bump_cur + size <= g_bump_end) {");
+    cb_line(b, "        uint8_t* res = g_bump_cur;");
+    cb_line(b, "        g_bump_cur += size;");
+    cb_line(b, "        return (int64_t)(uintptr_t)res;");
     cb_line(b, "    }");
-    cb_line(b, "    if (!g_bump_cur || g_bump_cur + size > g_bump_end) {");
-    cb_line(b, "        uint8_t* blk = (uint8_t*)calloc(1, 1048576u);");
-    cb_line(b, "        if (!blk) exit(1);");
-    cb_line(b, "        g_bump_cur = blk;");
-    cb_line(b, "        g_bump_end = blk + 1048576u;");
-    cb_line(b, "    }");
-    cb_line(b, "    uint8_t* res = g_bump_cur;");
-    cb_line(b, "    g_bump_cur += size;");
+    cb_line(b, "    int64_t slab_sz = (size + 24 > 1048576) ? (size + 24) : 1048576;");
+    cb_line(b, "    NvSlab* s = (NvSlab*)calloc(1, (size_t)slab_sz);");
+    cb_line(b, "    if (!s) exit(1);");
+    cb_line(b, "    s->prev = g_slab;");
+    cb_line(b, "    s->end = ((uint8_t*)s) + slab_sz;");
+    cb_line(b, "    s->size = slab_sz;");
+    cb_line(b, "    g_slab = s;");
+    cb_line(b, "    uint8_t* res = ((uint8_t*)s) + 24;");
+    cb_line(b, "    g_bump_cur = res + size;");
+    cb_line(b, "    g_bump_end = s->end;");
     cb_line(b, "    return (int64_t)(uintptr_t)res;");
     cb_line(b, "}");
     // 1: RT_PRINT
@@ -398,6 +409,34 @@ fn emit_c99_runtime(b: bytes) {
     cb_line(b, "    if (!cond) { nv_rt_3(msg); exit(1); }");
     cb_line(b, "    return 0;");
     cb_line(b, "}");
+    // 39: RT_ARENA_ENTER
+    cb_line(b, "static int64_t nv_rt_39(void) {");
+    cb_line(b, "    if (g_mark_sp >= g_mark_cap) {");
+    cb_line(b, "        int64_t ncap = g_mark_cap == 0 ? 256 : g_mark_cap * 2;");
+    cb_line(b, "        NvArenaMark* nm = (NvArenaMark*)realloc(g_marks, (size_t)ncap * sizeof(NvArenaMark));");
+    cb_line(b, "        if (!nm) exit(1);");
+    cb_line(b, "        g_marks = nm; g_mark_cap = ncap;");
+    cb_line(b, "    }");
+    cb_line(b, "    int64_t id = g_mark_sp++;");
+    cb_line(b, "    g_marks[id].slab = g_slab; g_marks[id].cur = g_bump_cur; g_marks[id].end = g_bump_end; g_marks[id].live = g_live_bytes;");
+    cb_line(b, "    return id;");
+    cb_line(b, "}");
+    // 40: RT_ARENA_LEAVE
+    cb_line(b, "static int64_t nv_rt_40(int64_t mid) {");
+    cb_line(b, "    if (mid < 0 || mid >= g_mark_sp) return 0;");
+    cb_line(b, "    NvArenaMark mk = g_marks[mid];");
+    cb_line(b, "    g_mark_sp = mid;");
+    cb_line(b, "    int popped = 0;");
+    cb_line(b, "    while (g_slab && g_slab != mk.slab) { NvSlab* prev = g_slab->prev; free(g_slab); g_slab = prev; popped = 1; }");
+    cb_line(b, "    if (mk.cur) {");
+    cb_line(b, "        uint8_t* zend = popped ? mk.end : g_bump_cur;");
+    cb_line(b, "        if (zend > mk.cur) memset(mk.cur, 0, (size_t)(zend - mk.cur));");
+    cb_line(b, "    }");
+    cb_line(b, "    g_bump_cur = mk.cur; g_bump_end = mk.end; g_live_bytes = mk.live;");
+    cb_line(b, "    return 0;");
+    cb_line(b, "}");
+    // 41: RT_LIVE_BYTES
+    cb_line(b, "static int64_t nv_rt_41(void) { return g_live_bytes; }");
     cb_line(b, "");
     cb_line(b, "static void nv_init_rt(int argc, char** argv) {");
     for i in 0..RT_COUNT {

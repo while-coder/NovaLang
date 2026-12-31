@@ -49,7 +49,7 @@ def verify_elf64(path: str, expected_osabi: int, expected_exit_sys: int) -> None
     assert data[code_off + 18:code_off + 21] == bytes([0x4C, 0x8D, 0x3D])
     rt_tbl_rel = struct.unpack_from("<i", data, code_off + 21)[0]
     rt_tbl_vaddr = 0x401000 + 25 + rt_tbl_rel
-    assert rt_tbl_vaddr == p1_vaddr + 0x20, f"{path}: g_rt_table={hex(rt_tbl_vaddr)}, expected {hex(p1_vaddr + 0x20)}"
+    assert rt_tbl_vaddr == p1_vaddr + 0x40, f"{path}: g_rt_table={hex(rt_tbl_vaddr)}, expected {hex(p1_vaddr + 0x40)}"
 
     # call user_main at offset +25 (E8 disp32)
     assert data[code_off + 25] == 0xE8
@@ -63,13 +63,13 @@ def verify_elf64(path: str, expected_osabi: int, expected_exit_sys: int) -> None
     assert exit_sys == expected_exit_sys, f"{path}: exit syscall={exit_sys}, expected {expected_exit_sys}"
     assert data[code_off + 38:code_off + 40] == bytes([0x0F, 0x05])
 
-    # Verify all 39 RT_TABLE entries emitted inside rt_init
+    # Verify all 42 RT_TABLE entries emitted inside rt_init
     # rt_init starts with 8B push + 6B mov + 7B lea r13,[rip+g_rt_table] = 21 bytes
     init_file = init_vaddr - 0x400000
     assert data[init_file + 14:init_file + 17] == bytes([0x4C, 0x8D, 0x2D])
     cur = init_file + 21
     rt_addrs = []
-    for i in range(39):
+    for i in range(42):
         assert data[cur:cur + 3] == bytes([0x48, 0x8D, 0x05]), f"{path}: rt_init slot {i} bad lea"
         rel = struct.unpack_from("<i", data, cur + 3)[0]
         target = 0x400000 + cur + 7 + rel
@@ -84,7 +84,7 @@ def verify_elf64(path: str, expected_osabi: int, expected_exit_sys: int) -> None
     print(
         f"OK ELF64 ({'FreeBSD' if expected_osabi == 9 else 'Linux'}): {path} "
         f"| size={len(data)}B | entry={hex(e_entry)} | main={hex(main_vaddr)} "
-        f"| rt_table={hex(rt_tbl_vaddr)} (39/39 slots verified) | exit_sys={exit_sys}"
+        f"| rt_table={hex(rt_tbl_vaddr)} (42/42 slots verified) | exit_sys={exit_sys}"
     )
 
 if __name__ == "__main__":

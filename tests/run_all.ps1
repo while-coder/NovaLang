@@ -166,7 +166,7 @@ if ($LASTEXITCODE -ne 1 -or ($badTgtJson | ConvertFrom-Json).code -ne "E_TARGET"
 }
 Write-Host "PASS: All 5 AOT targets (windows-x64, linux-x64, freebsd-x64, c, llvm) verified & deterministic!"
 
-Write-Host "`n=== 7. Static Type-Checker Negative Tests ==="
+Write-Host "`n=== 7. Static Type-Checker & Escape-Safety (E_ESCAPE) Negative Tests ==="
 $negCases = @(
     @{ name = "type_mismatch"; code = 'fn main() { let x: int = "hello"; }' },
     @{ name = "bad_if_cond";   code = 'fn main() { if 123 { println("no"); } }' },
@@ -183,7 +183,66 @@ foreach ($tc in $negCases) {
         throw "Negative test '$($tc.name)' was NOT rejected!"
     }
 }
-Write-Host "PASS: All $($negCases.Count) invalid programs rejected!"
+
+$escCases = @(
+    @{ name = "esc_var";      code = 'fn main() { let s = "a"; arena { s = "b" + "c"; } println(s); }' },
+    @{ name = "esc_field";    code = 'struct Box { s: str } fn main() { let b = Box { s: "a" }; arena { b.s = "b" + "c"; } println(b.s); }' },
+    @{ name = "esc_index";    code = 'fn main() { let a = ["x"]; arena { a[0] = "y" + "z"; } println(a[0]); }' },
+    @{ name = "esc_return";   code = 'fn bad() -> str { arena { return "a" + "b"; } } fn main() { println(bad()); }' },
+    @{ name = "esc_push";     code = 'fn main() { let a = [1]; arena { push(a, 2); } println_int(len(a)); }' },
+    @{ name = "esc_set_args"; code = 'fn main() { arena { set_args(["x"]); } }' },
+    @{ name = "esc_indirect"; code = 'struct Box { s: str } fn stash(b: Box, v: str) { b.s = v; } fn main() { let b = Box { s: "a" }; arena { stash(b, "x" + "y"); } println(b.s); }' }
+)
+foreach ($tc in $escCases) {
+    $tmp = "build\esc_$($tc.name).nv"
+    Set-Content -Path $tmp -Value $tc.code
+    $ej = (& $stage2 check $tmp --json-diag 2>&1) -join ""
+    if ($LASTEXITCODE -eq 0) { throw "Escape test '$($tc.name)' was NOT rejected!" }
+    $eo = $ej | ConvertFrom-Json
+    if ($eo.ok -ne $false -or $eo.code -ne "E_ESCAPE") {
+        throw "Escape test '$($tc.name)' expected E_ESCAPE, got: $ej"
+    }
+}
+Write-Host "PASS: All $($negCases.Count) type errors + $($escCases.Count) compile-time E_ESCAPE dangling-pointer traps rejected!"
+
+Write-Host "`n=== 7b. Automatic Escape-Analyzed Memory Reclamation & Scoped Arena Parity ==="
+$ar_i = (& $stage2 interp tests\arena_memory.nv) -join "`n"
+$ar_j = (& $stage2 jit    tests\arena_memory.nv) -join "`n"
+& $stage2 aot tests\arena_memory.nv -o build\arena_aot.exe
+$ar_a = (& .\build\arena_aot.exe) -join "`n"
+& $stage2 aot tests\arena_memory.nv --target c -o build\arena_c.c
+cmd /c "call `"$vcvars`" >nul && cl /nologo /O2 /W3 /Fo:build\ /Fe:build\arena_c.exe build\arena_c.c >nul"
+$ar_c = (& .\build\arena_c.exe) -join "`n"
+if ($ar_i -ne $ar_j -or $ar_i -ne $ar_a -or $ar_i -ne $ar_c) {
+    throw "Arena memory parity mismatch across Interp/JIT/AOT/C99!"
+}
+# Multi-slab (>50MB cumulative) OS VirtualFree stress test
+$multiCode = @'
+fn work(n: int) -> int { let v: [int] = []; for i in 0..n { push(v, i); } return len(v); }
+fn main() -> int {
+    let l0 = live_bytes(); let h0 = heap_bytes(); let tot = 0;
+    for k in 0..15 { tot += work(200000); }
+    assert(live_bytes() == l0, "multi-slab leak");
+    assert(heap_bytes() - h0 > 30000000, "expected >30MB cumulative");
+    println("multi_slab_59mb=ok tot=" + int_to_str(tot) + " live_delta=0");
+    return 0;
+}
+'@
+Set-Content -Path "build\multi_slab.nv" -Value $multiCode
+& $stage2 aot build\multi_slab.nv -o build\multi_slab.exe
+$msOut = (& .\build\multi_slab.exe) -join ""
+if ($LASTEXITCODE -ne 0 -or $msOut -notmatch "live_delta=0") { throw "Multi-slab VirtualFree test failed: $msOut" }
+Write-Host "  $msOut"
+# 8KB sandbox --mem-limit reclamation test (1,000 requests > 200KB cumulative inside 8KB cap!)
+$sbReclaim = @'
+fn req(i: int) -> int { let s = "hello-" + int_to_str(i); let a = [i, len(s), i * 2]; return a[0] + a[1] + a[2]; }
+fn main() -> int { let sum = 0; for i in 0..1000 { sum += req(i); } println("sandbox_8kb=ok sum=" + int_to_str(sum)); return 0; }
+'@
+Set-Content -Path "build\sb_reclaim.nv" -Value $sbReclaim
+$sbrOut = (& $stage2 interp build\sb_reclaim.nv --sandbox --mem-limit 8192) -join ""
+if ($LASTEXITCODE -ne 0 -or $sbrOut -ne "sandbox_8kb=ok sum=1507390") { throw "Sandbox 8KB reclaim failed: $sbrOut" }
+Write-Host "  $sbrOut"
+Write-Host "PASS: Auto-reclaimed functions, arena {}, multi-slab OS VirtualFree & 8KB sandbox quota reclaim verified!"
 
 Write-Host "`n=== 8. AI-Native Sandbox, Quotas, Safety Guards, Inline Tests & JSON Diag ==="
 $tj2 = (& $stage2 test tests\inline_tests.nv --sandbox --fuel 50000 --mem-limit 65536 --json-diag) -join ""

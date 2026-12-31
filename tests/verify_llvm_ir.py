@@ -28,7 +28,7 @@ def verify_llvm_ir(path: str) -> None:
             defined_fns.add(int(m_fn.group(1)))
 
     assert has_init_decl, f"{path}: missing declare void @nv_init_rt(i32, ptr)"
-    assert decl_rt == set(range(39)), f"{path}: expected 39 rt decls, got {len(decl_rt)}"
+    assert decl_rt == set(range(42)), f"{path}: expected 42 rt decls, got {len(decl_rt)}"
 
     # Pass 2: Verify every function's CFG, terminators, SSA single-assignment, and call targets
     in_fn = None

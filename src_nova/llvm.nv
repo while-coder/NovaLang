@@ -26,7 +26,7 @@ fn ll_emit_cstr(b: bytes, s: str) {
 }
 
 fn ll_rt_argc(rt_id: int) -> int {
-    if rt_id == 14 || rt_id == 20 || rt_id == 31 || rt_id == 34 || rt_id == 36 { return 0; }
+    if rt_id == 14 || rt_id == 20 || rt_id == 31 || rt_id == 34 || rt_id == 36 || rt_id == 39 || rt_id == 41 { return 0; }
     if rt_id == 10 || rt_id == 19 || rt_id == 24 { return 3; }
     if rt_id == 7 || rt_id == 8 || rt_id == 9 || rt_id == 16 || rt_id == 18 || rt_id == 22 || rt_id == 23 || rt_id == 25 || rt_id == 29 || rt_id == 30 || rt_id == 35 || rt_id == 38 { return 2; }
     return 1;

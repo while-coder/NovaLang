@@ -99,6 +99,7 @@ enum StmtKind {
     Return,
     ExprStmt,
     Match,
+    Arena,
 }
 
 struct MatchArm {

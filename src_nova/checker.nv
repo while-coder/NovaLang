@@ -71,6 +71,10 @@ struct CheckedFn {
     param_names: [str],
     param_types: [int],
     ret_type: int,
+    auto_arena: bool,
+    allocates: bool,
+    calls_global_escape: bool,
+    mutates_param: bool,
 }
 
 struct CheckedInfo {
@@ -91,6 +95,14 @@ struct ScopeVar {
     name: str,
     ty: int,
     depth: int,
+    arena_depth: int,
+}
+
+struct ArenaCallRecord {
+    callee_id: int,
+    file: str,
+    line: int,
+    fn_name: str,
 }
 
 struct Checker {
@@ -100,6 +112,20 @@ struct Checker {
     scope_depth: int,
     cur_ret_type: int,
     loop_depth: int,
+    arena_depth: int,
+    arena_calls: [ArenaCallRecord],
+}
+
+fn is_value_type(info: CheckedInfo, ty: int) -> bool {
+    if ty == TY_VOID || ty == TY_BOOL || is_int_type(ty) { return true; }
+    if ty >= 0 && ty < len(info.types) && info.types[ty].kind == SemTypeKind::Enum { return true; }
+    return false;
+}
+
+fn is_mutable_container(info: CheckedInfo, ty: int) -> bool {
+    if ty < 0 || ty >= len(info.types) { return false; }
+    let k = info.types[ty].kind;
+    return k == SemTypeKind::Struct || k == SemTypeKind::Array || k == SemTypeKind::Bytes;
 }
 
 fn c_align_up(v: int, a: int) -> int {
@@ -286,6 +312,7 @@ fn is_builtin(name: str) -> bool {
         "clock_ms" => { return true; }
         "jit_exec" => { return true; }
         "heap_bytes" => { return true; }
+        "live_bytes" => { return true; }
         "assert" => { return true; }
         _ => { return false; }
     }
@@ -293,6 +320,10 @@ fn is_builtin(name: str) -> bool {
 
 fn c_err(file: str, line: int, msg: str) {
     fail_diag("type", "E_TYPE", file, line, 1, file + ":" + int_to_str(line) + ": " + msg);
+}
+
+fn c_escape_err(file: str, line: int, msg: str) {
+    fail_diag("escape", "E_ESCAPE", file, line, 1, file + ":" + int_to_str(line) + ": " + msg);
 }
 
 fn check(prog: Program) -> CheckedInfo {
@@ -354,6 +385,8 @@ fn check(prog: Program) -> CheckedInfo {
         scope_depth: 0,
         cur_ret_type: TY_VOID,
         loop_depth: 0,
+        arena_depth: 0,
+        arena_calls: [],
     };
 
     // Pass 2a: Resolve struct fields & compact byte layout
@@ -449,6 +482,10 @@ fn check(prog: Program) -> CheckedInfo {
             param_names: pnames,
             param_types: ptypes,
             ret_type: rty,
+            auto_arena: false,
+            allocates: false,
+            calls_global_escape: false,
+            mutates_param: false,
         });
     }
 
@@ -464,6 +501,7 @@ fn check(prog: Program) -> CheckedInfo {
         c.scope_depth = 0;
         c.cur_ret_type = fi.ret_type;
         c.loop_depth = 0;
+        c.arena_depth = 0;
 
         c_push_scope(c);
         for j in 0..len(fi.param_names) {
@@ -484,10 +522,202 @@ fn check(prog: Program) -> CheckedInfo {
         c.scope_depth = 0;
         c.cur_ret_type = TY_VOID;
         c.loop_depth = 0;
+        c.arena_depth = 0;
         check_stmt(c, td.body);
     }
 
+    // Pass 4: Escape Analysis & Auto-Arena Classification
+    run_escape_analysis(c);
+
     return c.info;
+}
+
+struct FnScan {
+    allocates: bool,
+    calls_global_escape: bool,
+    mutates_container: bool,
+    callees: [int],
+}
+
+fn scan_expr_effects(c: Checker, expr_id: int, sc: FnScan) {
+    if expr_id < 0 { return; }
+    let e = c.prog.exprs[expr_id];
+    if e.kind == ExprKind::StructLit || e.kind == ExprKind::ArrayLit {
+        sc.allocates = true;
+        for i in 0..len(e.args) { scan_expr_effects(c, e.args[i], sc); }
+        return;
+    }
+    if e.kind == ExprKind::Unary || e.kind == ExprKind::Cast || e.kind == ExprKind::Field {
+        scan_expr_effects(c, e.left, sc);
+        return;
+    }
+    if e.kind == ExprKind::Binary {
+        if e.bin_op == BinOp::Add && e.resolved_type == TY_STR {
+            sc.allocates = true;
+        }
+        scan_expr_effects(c, e.left, sc);
+        scan_expr_effects(c, e.right, sc);
+        return;
+    }
+    if e.kind == ExprKind::Index {
+        scan_expr_effects(c, e.left, sc);
+        scan_expr_effects(c, e.right, sc);
+        return;
+    }
+    if e.kind == ExprKind::Call {
+        let callee = c.prog.exprs[e.left];
+        let fname = callee.str_val;
+        for i in 0..len(e.args) { scan_expr_effects(c, e.args[i], sc); }
+        if is_builtin(fname) {
+            if fname == "set_args" || fname == "jit_exec" {
+                sc.calls_global_escape = true;
+            }
+            if fname == "push" || fname == "bytes_push" || fname == "bytes_append" {
+                sc.allocates = true;
+                sc.mutates_container = true;
+            }
+            if fname == "bytes_new" || fname == "str_slice" || fname == "str_from_byte" || fname == "int_to_str" || fname == "uint_to_str" || fname == "bytes_to_str" || fname == "read_file" || fname == "print_int" || fname == "println_int" {
+                sc.allocates = true;
+            }
+        } else {
+            let fid = find_fn(c.info, fname);
+            if fid >= 0 { push(sc.callees, fid); }
+        }
+    }
+}
+
+fn scan_stmt_effects(c: Checker, stmt_id: int, sc: FnScan) {
+    if stmt_id < 0 { return; }
+    let s = c.prog.stmts[stmt_id];
+    if s.kind == StmtKind::Block {
+        for i in 0..len(s.stmts) { scan_stmt_effects(c, s.stmts[i], sc); }
+        return;
+    }
+    if s.kind == StmtKind::Arena {
+        scan_stmt_effects(c, s.body, sc);
+        return;
+    }
+    if s.kind == StmtKind::Let || s.kind == StmtKind::ExprStmt || s.kind == StmtKind::Return {
+        scan_expr_effects(c, s.expr, sc);
+        return;
+    }
+    if s.kind == StmtKind::Assign {
+        if s.compound_op == 1 && s.expr >= 0 && c.prog.exprs[s.expr].resolved_type == TY_STR {
+            sc.allocates = true;
+        }
+        scan_expr_effects(c, s.expr, sc);
+        return;
+    }
+    if s.kind == StmtKind::AssignField {
+        sc.mutates_container = true;
+        if s.compound_op == 1 && s.expr >= 0 && c.prog.exprs[s.expr].resolved_type == TY_STR {
+            sc.allocates = true;
+        }
+        scan_expr_effects(c, s.target_expr, sc);
+        scan_expr_effects(c, s.expr, sc);
+        return;
+    }
+    if s.kind == StmtKind::AssignIndex {
+        sc.mutates_container = true;
+        if s.compound_op == 1 && s.expr >= 0 && c.prog.exprs[s.expr].resolved_type == TY_STR {
+            sc.allocates = true;
+        }
+        scan_expr_effects(c, s.target_expr, sc);
+        scan_expr_effects(c, s.index_expr, sc);
+        scan_expr_effects(c, s.expr, sc);
+        return;
+    }
+    if s.kind == StmtKind::If {
+        scan_expr_effects(c, s.expr, sc);
+        scan_stmt_effects(c, s.body, sc);
+        scan_stmt_effects(c, s.else_body, sc);
+        return;
+    }
+    if s.kind == StmtKind::While {
+        scan_expr_effects(c, s.expr, sc);
+        scan_stmt_effects(c, s.body, sc);
+        return;
+    }
+    if s.kind == StmtKind::For {
+        scan_expr_effects(c, s.target_expr, sc);
+        scan_expr_effects(c, s.index_expr, sc);
+        scan_stmt_effects(c, s.body, sc);
+        return;
+    }
+    if s.kind == StmtKind::Match {
+        scan_expr_effects(c, s.expr, sc);
+        for i in 0..len(s.arms) {
+            if !s.arms[i].is_wildcard { scan_expr_effects(c, s.arms[i].pat_expr, sc); }
+            scan_stmt_effects(c, s.arms[i].body, sc);
+        }
+        return;
+    }
+}
+
+fn run_escape_analysis(c: Checker) {
+    let n = len(c.prog.funcs);
+    let scans: [FnScan] = [];
+    for i in 0..n {
+        let sc = FnScan { allocates: false, calls_global_escape: false, mutates_container: false, callees: [] };
+        scan_stmt_effects(c, c.prog.funcs[i].body, sc);
+        let fi = c.info.funcs[i];
+        fi.allocates = sc.allocates;
+        fi.calls_global_escape = sc.calls_global_escape;
+        let has_mut_param = false;
+        for p in 0..len(fi.param_types) {
+            if is_mutable_container(c.info, fi.param_types[p]) { has_mut_param = true; }
+        }
+        fi.mutates_param = has_mut_param && sc.mutates_container;
+        push(scans, sc);
+    }
+
+    // Transitive call-graph fixpoint
+    let changed = true;
+    while changed {
+        changed = false;
+        for i in 0..n {
+            let fi = c.info.funcs[i];
+            let has_mut_param = false;
+            for p in 0..len(fi.param_types) {
+                if is_mutable_container(c.info, fi.param_types[p]) { has_mut_param = true; }
+            }
+            let callees = scans[i].callees;
+            for k in 0..len(callees) {
+                let cid = callees[k];
+                let cf = c.info.funcs[cid];
+                if cf.allocates && !fi.allocates { fi.allocates = true; changed = true; }
+                if cf.calls_global_escape && !fi.calls_global_escape { fi.calls_global_escape = true; changed = true; }
+                if has_mut_param && cf.mutates_param && !fi.mutates_param { fi.mutates_param = true; changed = true; }
+            }
+        }
+    }
+
+    // Verify indirect arena escapes (outer mutable container passed to mutating callee inside arena)
+    for i in 0..len(c.arena_calls) {
+        let rec = c.arena_calls[i];
+        if c.info.funcs[rec.callee_id].mutates_param {
+            c_escape_err(rec.file, rec.line, "cannot pass outer mutable container to mutating function '" + rec.fn_name + "' inside arena block");
+        }
+    }
+
+    // Classify non-escaping allocating functions for automatic arena reclamation
+    for i in 0..n {
+        if i == c.info.main_fn_id { continue; }
+        let fi = c.info.funcs[i];
+        if !fi.allocates || fi.calls_global_escape { continue; }
+        if !is_value_type(c.info, fi.ret_type) { continue; }
+        let safe_params = true;
+        for p in 0..len(fi.param_types) {
+            let pt = fi.param_types[p];
+            if !is_value_type(c.info, pt) && pt != TY_STR {
+                safe_params = false;
+                break;
+            }
+        }
+        if safe_params {
+            fi.auto_arena = true;
+        }
+    }
 }
 
 fn resolve_type(c: Checker, type_node_id: int, file: str, line: int) -> int {
@@ -613,7 +843,7 @@ fn c_pop_scope(c: Checker) {
 }
 
 fn c_define_var(c: Checker, name: str, ty: int) {
-    push(c.vars, ScopeVar { name: name, ty: ty, depth: c.scope_depth });
+    push(c.vars, ScopeVar { name: name, ty: ty, depth: c.scope_depth, arena_depth: c.arena_depth });
 }
 
 fn c_lookup_var(c: Checker, name: str) -> int {
@@ -623,6 +853,27 @@ fn c_lookup_var(c: Checker, name: str) -> int {
         i -= 1;
     }
     return -1;
+}
+
+fn c_lookup_var_arena(c: Checker, name: str) -> int {
+    let i = len(c.vars) - 1;
+    while i >= 0 {
+        if c.vars[i].name == name { return c.vars[i].arena_depth; }
+        i -= 1;
+    }
+    return 0;
+}
+
+fn expr_arena_depth(c: Checker, expr_id: int) -> int {
+    if expr_id < 0 { return c.arena_depth; }
+    let e = c.prog.exprs[expr_id];
+    if e.kind == ExprKind::Ident {
+        return c_lookup_var_arena(c, e.str_val);
+    }
+    if e.kind == ExprKind::Field || e.kind == ExprKind::Index {
+        return expr_arena_depth(c, e.left);
+    }
+    return c.arena_depth;
 }
 
 fn check_assign_op(c: Checker, file: str, line: int, lhs_ty: int, rhs_ty: int, compound_op: int) {
@@ -647,6 +898,12 @@ fn check_stmt(c: Checker, stmt_id: int) -> bool {
         c_pop_scope(c);
         return returned;
     }
+    if s.kind == StmtKind::Arena {
+        c.arena_depth += 1;
+        let returned = check_stmt(c, s.body);
+        c.arena_depth -= 1;
+        return returned;
+    }
     if s.kind == StmtKind::Let {
         let ann_ty = -1;
         if s.type_ann >= 0 { ann_ty = resolve_type(c, s.type_ann, s.file, s.line); }
@@ -664,6 +921,9 @@ fn check_stmt(c: Checker, stmt_id: int) -> bool {
         if var_ty < 0 { c_err(s.file, s.line, "undefined variable '" + s.name + "'"); }
         let rhs_ty = check_expr(c, s.expr, var_ty);
         check_assign_op(c, s.file, s.line, var_ty, rhs_ty, s.compound_op);
+        if c.arena_depth > 0 && c_lookup_var_arena(c, s.name) < c.arena_depth && !is_value_type(c.info, var_ty) {
+            c_escape_err(s.file, s.line, "cannot assign heap value to outer variable '" + s.name + "' from inside arena block");
+        }
         return false;
     }
     if s.kind == StmtKind::AssignField {
@@ -675,6 +935,9 @@ fn check_stmt(c: Checker, stmt_id: int) -> bool {
         let fty = c.info.structs[st.id].fields[fid].ty;
         let rhs_ty = check_expr(c, s.expr, fty);
         check_assign_op(c, s.file, s.line, fty, rhs_ty, s.compound_op);
+        if c.arena_depth > 0 && expr_arena_depth(c, s.target_expr) < c.arena_depth && !is_value_type(c.info, fty) {
+            c_escape_err(s.file, s.line, "cannot store heap reference into outer struct field '" + s.name + "' from inside arena block");
+        }
         return false;
     }
     if s.kind == StmtKind::AssignIndex {
@@ -688,6 +951,9 @@ fn check_stmt(c: Checker, stmt_id: int) -> bool {
         else { c_err(s.file, s.line, "cannot index-assign type " + type_name(c.info, arr_ty)); }
         let rhs_ty = check_expr(c, s.expr, elem_ty);
         check_assign_op(c, s.file, s.line, elem_ty, rhs_ty, s.compound_op);
+        if c.arena_depth > 0 && expr_arena_depth(c, s.target_expr) < c.arena_depth && !is_value_type(c.info, elem_ty) {
+            c_escape_err(s.file, s.line, "cannot store heap reference into outer array from inside arena block");
+        }
         return false;
     }
     if s.kind == StmtKind::If {
@@ -730,6 +996,9 @@ fn check_stmt(c: Checker, stmt_id: int) -> bool {
             if c.cur_ret_type == TY_VOID { c_err(s.file, s.line, "cannot return value from void function"); }
             if ety != c.cur_ret_type {
                 c_err(s.file, s.line, "return type mismatch: expected " + type_name(c.info, c.cur_ret_type) + ", got " + type_name(c.info, ety));
+            }
+            if c.arena_depth > 0 && !is_value_type(c.info, c.cur_ret_type) {
+                c_escape_err(s.file, s.line, "cannot return heap reference from inside arena block");
             }
         }
         return true;
@@ -872,6 +1141,9 @@ fn check_expr(c: Checker, expr_id: int, expected_ty: int) -> int {
                 if aty != fdef.param_types[i] {
                     c_err(e.file, e.line, "arg type mismatch in call to '" + fname + "'");
                 }
+                if c.arena_depth > 0 && is_mutable_container(c.info, fdef.param_types[i]) && expr_arena_depth(c, e.args[i]) < c.arena_depth {
+                    push(c.arena_calls, ArenaCallRecord { callee_id: fid, file: e.file, line: e.line, fn_name: fname });
+                }
             }
             ty = fdef.ret_type;
         }
@@ -981,6 +1253,9 @@ fn check_builtin_call(c: Checker, name: str, call_args: [int], file: str, line: 
         let arr_ty = check_expr(c, call_args[0], -1);
         if c.info.types[arr_ty].kind != SemTypeKind::Array { c_err(file, line, "push() expects array"); }
         check_arg(c, name, call_args[1], c.info.types[arr_ty].id, file, line);
+        if c.arena_depth > 0 && expr_arena_depth(c, call_args[0]) < c.arena_depth {
+            c_escape_err(file, line, "cannot grow outer array via 'push' inside arena block");
+        }
         return TY_VOID;
     }
     if name == "pop" {
@@ -1006,18 +1281,36 @@ fn check_builtin_call(c: Checker, name: str, call_args: [int], file: str, line: 
     }
     if name == "bytes_new" { expect_argc(name, call_args, 0, file, line); return TY_BYTES; }
     if name == "bytes_len" { expect_argc(name, call_args, 1, file, line); check_arg(c, name, call_args[0], TY_BYTES, file, line); return TY_INT; }
-    if name == "bytes_push" { expect_argc(name, call_args, 2, file, line); check_arg(c, name, call_args[0], TY_BYTES, file, line); check_arg(c, name, call_args[1], TY_INT, file, line); return TY_VOID; }
+    if name == "bytes_push" {
+        expect_argc(name, call_args, 2, file, line); check_arg(c, name, call_args[0], TY_BYTES, file, line); check_arg(c, name, call_args[1], TY_INT, file, line);
+        if c.arena_depth > 0 && expr_arena_depth(c, call_args[0]) < c.arena_depth {
+            c_escape_err(file, line, "cannot grow outer bytes buffer via 'bytes_push' inside arena block");
+        }
+        return TY_VOID;
+    }
     if name == "bytes_get" { expect_argc(name, call_args, 2, file, line); check_arg(c, name, call_args[0], TY_BYTES, file, line); check_arg(c, name, call_args[1], TY_INT, file, line); return TY_INT; }
     if name == "bytes_set" { expect_argc(name, call_args, 3, file, line); check_arg(c, name, call_args[0], TY_BYTES, file, line); check_arg(c, name, call_args[1], TY_INT, file, line); check_arg(c, name, call_args[2], TY_INT, file, line); return TY_VOID; }
-    if name == "bytes_append" { expect_argc(name, call_args, 2, file, line); check_arg(c, name, call_args[0], TY_BYTES, file, line); check_arg(c, name, call_args[1], TY_BYTES, file, line); return TY_VOID; }
+    if name == "bytes_append" {
+        expect_argc(name, call_args, 2, file, line); check_arg(c, name, call_args[0], TY_BYTES, file, line); check_arg(c, name, call_args[1], TY_BYTES, file, line);
+        if c.arena_depth > 0 && expr_arena_depth(c, call_args[0]) < c.arena_depth {
+            c_escape_err(file, line, "cannot grow outer bytes buffer via 'bytes_append' inside arena block");
+        }
+        return TY_VOID;
+    }
     if name == "bytes_to_str" { expect_argc(name, call_args, 1, file, line); check_arg(c, name, call_args[0], TY_BYTES, file, line); return TY_STR; }
     if name == "file_exists" { expect_argc(name, call_args, 1, file, line); check_arg(c, name, call_args[0], TY_STR, file, line); return TY_BOOL; }
     if name == "read_file" { expect_argc(name, call_args, 1, file, line); check_arg(c, name, call_args[0], TY_STR, file, line); return TY_STR; }
     if name == "write_file" { expect_argc(name, call_args, 2, file, line); check_arg(c, name, call_args[0], TY_STR, file, line); check_arg(c, name, call_args[1], TY_STR, file, line); return TY_BOOL; }
     if name == "write_bytes" { expect_argc(name, call_args, 2, file, line); check_arg(c, name, call_args[0], TY_STR, file, line); check_arg(c, name, call_args[1], TY_BYTES, file, line); return TY_BOOL; }
     if name == "args" { expect_argc(name, call_args, 0, file, line); return array_of(c.info, TY_STR); }
-    if name == "set_args" { expect_argc(name, call_args, 1, file, line); check_arg(c, name, call_args[0], array_of(c.info, TY_STR), file, line); return TY_VOID; }
-    if name == "clock_ms" || name == "heap_bytes" { expect_argc(name, call_args, 0, file, line); return TY_INT; }
+    if name == "set_args" {
+        expect_argc(name, call_args, 1, file, line); check_arg(c, name, call_args[0], array_of(c.info, TY_STR), file, line);
+        if c.arena_depth > 0 {
+            c_escape_err(file, line, "cannot call 'set_args' inside arena block");
+        }
+        return TY_VOID;
+    }
+    if name == "clock_ms" || name == "heap_bytes" || name == "live_bytes" { expect_argc(name, call_args, 0, file, line); return TY_INT; }
     if name == "jit_exec" { expect_argc(name, call_args, 2, file, line); check_arg(c, name, call_args[0], TY_BYTES, file, line); check_arg(c, name, call_args[1], TY_INT, file, line); return TY_INT; }
     if name == "assert" {
         if len(call_args) != 1 && len(call_args) != 2 {

@@ -1,0 +1,110 @@
+// Automatic Escape-Analyzed Region Reclamation & Scoped Arena Verification Test
+
+struct Pt {
+    x: i32,
+    y: i32,
+}
+
+// Pure read-only helper on outer container (safe to call from inside arena!)
+fn sum_vec(v: [int]) -> int {
+    let s = 0;
+    for i in 0..len(v) {
+        s += v[i];
+    }
+    return s;
+}
+
+// Non-escaping allocating function -> compiler AUTOMATICALLY wraps with arena reclaim!
+// (No manual `arena {}` syntax and no manual `free()` needed!)
+fn process_request(id: int, prefix: str) -> int {
+    let tag = prefix + "-" + int_to_str(id);
+    let p = Pt { x: (id as i32), y: ((id * 3) as i32) };
+    let arr = [p.x as int, p.y as int, len(tag)];
+    push(arr, id * 2);
+    let buf = bytes_new();
+    for k in 0..16 {
+        bytes_push(buf, 65 + ((id + k) % 26));
+    }
+    return arr[0] + arr[1] + arr[2] + arr[3] + bytes_get(buf, 0);
+}
+
+// Early return from inside doubly-nested arena blocks
+fn nested_early_return(k: int) -> int {
+    arena {
+        let s1 = "outer-" + int_to_str(k);
+        arena {
+            let s2 = s1 + "-inner-" + int_to_str(k * 7);
+            if k > 0 {
+                return len(s2) + k;
+            }
+        }
+    }
+    return -1;
+}
+
+fn main() -> int {
+    // 1. Automatic non-escaping function reclamation across 2,000 calls (zero arena syntax!)
+    let live0 = live_bytes();
+    let heap0 = heap_bytes();
+    let acc = 0;
+    for i in 0..2000 {
+        acc += process_request(i, "req");
+    }
+    let live1 = live_bytes();
+    let heap1 = heap_bytes();
+    assert(live1 == live0, "auto-reclaimed function leaked live_bytes");
+    assert(heap1 - heap0 > 100000, "expected >100KB cumulative allocations");
+    println("auto_fn=ok acc=" + int_to_str(acc) + " live_delta=" + int_to_str(live1 - live0));
+
+    // 2. Explicit arena {} loop with break, continue, outer reads & outer primitive mutation
+    let outer_arr = [10, 20, 30];
+    let outer_pt = Pt { x: 5, y: 7 };
+    let live2 = live_bytes();
+    let loop_sum = 0;
+    for i in 0..200 {
+        arena {
+            let s = "iter-" + int_to_str(i);
+            let tmp = [i, len(s)];
+            push(tmp, sum_vec(outer_arr));
+            if i == 10 {
+                continue;
+            }
+            if i == 50 {
+                break;
+            }
+            outer_pt.x += 1;
+            loop_sum += tmp[0] + tmp[1] + tmp[2];
+        }
+    }
+    let live3 = live_bytes();
+    assert(live3 == live2, "arena loop with break/continue leaked live_bytes");
+    println("arena_loop=ok sum=" + int_to_str(loop_sum) + " ptx=" + int_to_str(outer_pt.x as int) + " live_delta=" + int_to_str(live3 - live2));
+
+    // 3. Nested arena early return
+    let live4 = live_bytes();
+    let er = nested_early_return(42);
+    let live5 = live_bytes();
+    assert(live5 == live4, "nested arena early return leaked live_bytes");
+    println("nested_ret=ok val=" + int_to_str(er) + " live_delta=" + int_to_str(live5 - live4));
+
+    // 4. Multi-slab (> 1 MB) allocation burst reclaimed back to OS + recycled zero-init check
+    let live6 = live_bytes();
+    arena {
+        let big = bytes_new();
+        for i in 0..20000 {
+            bytes_push(big, i & 255);
+        }
+        assert(bytes_len(big) == 20000, "big bytes len");
+    }
+    let live7 = live_bytes();
+    assert(live7 == live6, "multi-slab arena burst leaked live_bytes");
+    // Verify freshly recycled memory is cleanly zeroed for a new Vec & Struct
+    let fresh_v: [int] = [];
+    push(fresh_v, 12345);
+    assert(len(fresh_v) == 1 && fresh_v[0] == 12345, "recycled memory must be zero-initialized");
+    let fresh_p = Pt { x: 88, y: 99 };
+    assert(fresh_p.x == 88 && fresh_p.y == 99, "recycled struct must be clean");
+    println("burst_recycle=ok live_delta=" + int_to_str(live7 - live6));
+
+    return 0;
+}

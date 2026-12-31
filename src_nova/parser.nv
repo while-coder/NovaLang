@@ -394,6 +394,13 @@ fn parse_stmt(p: Parser) -> int {
     if k == TokenKind::KwMatch {
         return parse_match(p);
     }
+    if k == TokenKind::Ident && p_cur(p).text == "arena" && p_peek(p, 1).kind == TokenKind::LBrace {
+        let tok = p_advance(p);
+        let body = parse_block(p);
+        let s = make_stmt(StmtKind::Arena, p.file, tok.line, tok.col);
+        s.body = body;
+        return add_stmt(p.prog, s);
+    }
 
     let start_tok = p_cur(p);
     let lhs = parse_expr(p, true);

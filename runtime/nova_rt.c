@@ -25,30 +25,41 @@ typedef struct { int64_t len; uint8_t data[1]; } NvStr;
 typedef struct { int64_t len; int64_t cap; int64_t* data; } NvVec;
 typedef struct { int64_t len; int64_t cap; uint8_t* data; } NvBytes;
 
+typedef struct NvSlab { struct NvSlab* prev; uint8_t* end; int64_t size; } NvSlab;
+typedef struct { NvSlab* slab; uint8_t* cur; uint8_t* end; int64_t live; } NvArenaMark;
+
+static NvSlab* g_slab = NULL;
 static uint8_t* g_bump_cur = NULL;
 static uint8_t* g_bump_end = NULL;
 static int64_t g_heap_bytes = 0;
+static int64_t g_live_bytes = 0;
+static NvArenaMark* g_marks = NULL;
+static int64_t g_mark_sp = 0;
+static int64_t g_mark_cap = 0;
 static int64_t g_args = 0;
-static void* g_rt_table[39];
+static void* g_rt_table[42];
 
 int64_t nv_rt_12(int64_t n);
 
 int64_t nv_rt_0(int64_t size) {
     if (size < 1) size = 1;
     g_heap_bytes += size;
-    if (size > 65536) {
-        void* p = calloc(1, (size_t)size);
-        if (!p) exit(1);
-        return (int64_t)(uintptr_t)p;
+    g_live_bytes += size;
+    if (g_bump_cur && g_bump_cur + size <= g_bump_end) {
+        uint8_t* res = g_bump_cur;
+        g_bump_cur += size;
+        return (int64_t)(uintptr_t)res;
     }
-    if (!g_bump_cur || g_bump_cur + size > g_bump_end) {
-        uint8_t* blk = (uint8_t*)calloc(1, 1048576u);
-        if (!blk) exit(1);
-        g_bump_cur = blk;
-        g_bump_end = blk + 1048576u;
-    }
-    uint8_t* res = g_bump_cur;
-    g_bump_cur += size;
+    int64_t slab_sz = (size + 24 > 1048576) ? (size + 24) : 1048576;
+    NvSlab* s = (NvSlab*)calloc(1, (size_t)slab_sz);
+    if (!s) exit(1);
+    s->prev = g_slab;
+    s->end = ((uint8_t*)s) + slab_sz;
+    s->size = slab_sz;
+    g_slab = s;
+    uint8_t* res = ((uint8_t*)s) + 24;
+    g_bump_cur = res + size;
+    g_bump_end = s->end;
     return (int64_t)(uintptr_t)res;
 }
 
@@ -296,12 +307,40 @@ int64_t nv_rt_38(int64_t cond, int64_t msg) {
     return 0;
 }
 
+int64_t nv_rt_39(void) {
+    if (g_mark_sp >= g_mark_cap) {
+        int64_t ncap = g_mark_cap == 0 ? 256 : g_mark_cap * 2;
+        NvArenaMark* nm = (NvArenaMark*)realloc(g_marks, (size_t)ncap * sizeof(NvArenaMark));
+        if (!nm) exit(1);
+        g_marks = nm; g_mark_cap = ncap;
+    }
+    int64_t id = g_mark_sp++;
+    g_marks[id].slab = g_slab; g_marks[id].cur = g_bump_cur; g_marks[id].end = g_bump_end; g_marks[id].live = g_live_bytes;
+    return id;
+}
+
+int64_t nv_rt_40(int64_t mid) {
+    if (mid < 0 || mid >= g_mark_sp) return 0;
+    NvArenaMark mk = g_marks[mid];
+    g_mark_sp = mid;
+    int popped = 0;
+    while (g_slab && g_slab != mk.slab) { NvSlab* prev = g_slab->prev; free(g_slab); g_slab = prev; popped = 1; }
+    if (mk.cur) {
+        uint8_t* zend = popped ? mk.end : g_bump_cur;
+        if (zend > mk.cur) memset(mk.cur, 0, (size_t)(zend - mk.cur));
+    }
+    g_bump_cur = mk.cur; g_bump_end = mk.end; g_live_bytes = mk.live;
+    return 0;
+}
+
+int64_t nv_rt_41(void) { return g_live_bytes; }
+
 void nv_init_rt(int argc, char** argv) {
 #ifdef _WIN32
     _setmode(_fileno(stdout), _O_BINARY);
     _setmode(_fileno(stderr), _O_BINARY);
 #endif
-    void* tbl[39] = {
+    void* tbl[42] = {
         (void*)(uintptr_t)nv_rt_0,  (void*)(uintptr_t)nv_rt_1,  (void*)(uintptr_t)nv_rt_2,
         (void*)(uintptr_t)nv_rt_3,  (void*)(uintptr_t)nv_rt_4,  (void*)(uintptr_t)nv_rt_5,
         (void*)(uintptr_t)nv_rt_6,  (void*)(uintptr_t)nv_rt_7,  (void*)(uintptr_t)nv_rt_8,
@@ -314,7 +353,8 @@ void nv_init_rt(int argc, char** argv) {
         (void*)(uintptr_t)nv_rt_27, (void*)(uintptr_t)nv_rt_28, (void*)(uintptr_t)nv_rt_29,
         (void*)(uintptr_t)nv_rt_30, (void*)(uintptr_t)nv_rt_31, (void*)(uintptr_t)nv_rt_32,
         (void*)(uintptr_t)nv_rt_33, (void*)(uintptr_t)nv_rt_34, (void*)(uintptr_t)nv_rt_35,
-        (void*)(uintptr_t)nv_rt_36, (void*)(uintptr_t)nv_rt_37, (void*)(uintptr_t)nv_rt_38
+        (void*)(uintptr_t)nv_rt_36, (void*)(uintptr_t)nv_rt_37, (void*)(uintptr_t)nv_rt_38,
+        (void*)(uintptr_t)nv_rt_39, (void*)(uintptr_t)nv_rt_40, (void*)(uintptr_t)nv_rt_41
     };
     memcpy(g_rt_table, tbl, sizeof(g_rt_table));
     g_args = nv_rt_14();

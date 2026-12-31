@@ -24,6 +24,15 @@ struct Frame {
     locals: [int],
 }
 
+struct VmArenaMark {
+    str_len: int,
+    vec_len: int,
+    buf_len: int,
+    struct_len: int,
+    live_bytes: int,
+    mem_used: int,
+}
+
 struct Vm {
     strs: [str],
     vecs: [[int]],
@@ -31,7 +40,9 @@ struct Vm {
     structs: [bytes],
     stack: [int],
     heap_bytes: int,
+    live_bytes: int,
     mem_used: int,
+    arena_marks: [VmArenaMark],
     trapped: bool,
     trap_code: str,
     trap_msg: str,
@@ -91,6 +102,7 @@ fn vm_charge_mem(vm: Vm, sz: int) {
 fn vm_alloc_str(vm: Vm, s: str) -> int {
     let sz = len(s) + 9;
     vm.heap_bytes += sz;
+    vm.live_bytes += sz;
     vm_charge_mem(vm, sz);
     let id = len(vm.strs);
     push(vm.strs, s);
@@ -109,6 +121,7 @@ fn vm_call_rt(vm: Vm, rt_id: int, argc: int) -> int {
         let sz = a[0];
         if sz < 1 { sz = 1; }
         vm.heap_bytes += sz;
+        vm.live_bytes += sz;
         vm_charge_mem(vm, sz);
         if vm.trapped { return 0; }
         let obj = bytes_new();
@@ -147,6 +160,7 @@ fn vm_call_rt(vm: Vm, rt_id: int, argc: int) -> int {
     }
     if rt_id == RT_VEC_NEW {
         vm.heap_bytes += 24;
+        vm.live_bytes += 24;
         vm_charge_mem(vm, 24);
         let id = len(vm.vecs);
         push(vm.vecs, []);
@@ -186,6 +200,7 @@ fn vm_call_rt(vm: Vm, rt_id: int, argc: int) -> int {
     }
     if rt_id == RT_BYTES_NEW {
         vm.heap_bytes += 24;
+        vm.live_bytes += 24;
         vm_charge_mem(vm, 24);
         let id = len(vm.bufs);
         push(vm.bufs, bytes_new());
@@ -264,6 +279,7 @@ fn vm_call_rt(vm: Vm, rt_id: int, argc: int) -> int {
     }
     if rt_id == RT_ARGS {
         vm.heap_bytes += 24;
+        vm.live_bytes += 24;
         vm_charge_mem(vm, 24);
         let cur = args();
         let v: [int] = [];
@@ -307,6 +323,33 @@ fn vm_call_rt(vm: Vm, rt_id: int, argc: int) -> int {
         }
         return 0;
     }
+    if rt_id == RT_ARENA_ENTER {
+        let mid = len(vm.arena_marks);
+        push(vm.arena_marks, VmArenaMark {
+            str_len: len(vm.strs),
+            vec_len: len(vm.vecs),
+            buf_len: len(vm.bufs),
+            struct_len: len(vm.structs),
+            live_bytes: vm.live_bytes,
+            mem_used: vm.mem_used,
+        });
+        return mid;
+    }
+    if rt_id == RT_ARENA_LEAVE {
+        let mid = a[0];
+        if mid >= 0 && mid < len(vm.arena_marks) {
+            let mk = vm.arena_marks[mid];
+            while len(vm.arena_marks) > mid { pop(vm.arena_marks); }
+            while len(vm.strs) > mk.str_len { pop(vm.strs); }
+            while len(vm.vecs) > mk.vec_len { pop(vm.vecs); }
+            while len(vm.bufs) > mk.buf_len { pop(vm.bufs); }
+            while len(vm.structs) > mk.struct_len { pop(vm.structs); }
+            vm.live_bytes = mk.live_bytes;
+            vm.mem_used = mk.mem_used;
+        }
+        return 0;
+    }
+    if rt_id == RT_LIVE_BYTES { return vm.live_bytes; }
     vm_trap(vm, "E_INTERNAL", "unknown runtime function");
     return 0;
 }
@@ -335,7 +378,9 @@ fn interp_run_func(m: IrModule, entry_func_id: int, opts: VmOptions) -> VmResult
         structs: [],
         stack: [],
         heap_bytes: 0,
+        live_bytes: 0,
         mem_used: 0,
+        arena_marks: [],
         trapped: false,
         trap_code: "",
         trap_msg: "",

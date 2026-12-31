@@ -40,7 +40,10 @@ const RT_JIT_EXEC: int = 35;
 const RT_HEAP_BYTES: int = 36;
 const RT_UINT_TO_STR: int = 37;
 const RT_ASSERT: int = 38;
-const RT_COUNT: int = 39;
+const RT_ARENA_ENTER: int = 39;
+const RT_ARENA_LEAVE: int = 40;
+const RT_LIVE_BYTES: int = 41;
+const RT_COUNT: int = 42;
 
 enum OpCode {
     PushInt,
@@ -120,6 +123,7 @@ struct LocalBinding {
 struct LoopCtx {
     break_patches: [int],
     continue_patches: [int],
+    arena_depth: int,
 }
 
 struct Lowerer {
@@ -131,6 +135,7 @@ struct Lowerer {
     scope_depth: int,
     next_slot: int,
     loops: [LoopCtx],
+    arena_marks: [int],
 }
 
 fn l_intern_str(l: Lowerer, s: str) -> int {
@@ -204,6 +209,7 @@ fn lower(prog: Program, info: CheckedInfo) -> IrModule {
         scope_depth: 0,
         next_slot: 0,
         loops: [],
+        arena_marks: [],
     };
     let ir_funcs: [IrFunc] = [];
 
@@ -215,10 +221,17 @@ fn lower(prog: Program, info: CheckedInfo) -> IrModule {
         l.scope_depth = 0;
         l.next_slot = 0;
         l.loops = [];
+        l.arena_marks = [];
 
         l_push_scope(l);
         for j in 0..len(fi.param_names) {
             l_alloc_local(l, fi.param_names[j]);
+        }
+        if fi.auto_arena {
+            let fn_mark = l_alloc_temp(l);
+            l_emit(l, OpCode::CallRt, RT_ARENA_ENTER, 0);
+            l_emit(l, OpCode::StoreLocal, fn_mark, 0);
+            push(l.arena_marks, fn_mark);
         }
         lower_stmt(l, fd.body);
         l_pop_scope(l);
@@ -235,6 +248,11 @@ fn lower(prog: Program, info: CheckedInfo) -> IrModule {
             }
         }
         if !ends_ret {
+            if fi.auto_arena {
+                l_emit(l, OpCode::LoadLocal, l.arena_marks[0], 0);
+                l_emit(l, OpCode::CallRt, RT_ARENA_LEAVE, 1);
+                l_emit(l, OpCode::Pop, 0, 0);
+            }
             l_emit(l, OpCode::PushInt, 0, 0);
             l_emit(l, OpCode::Ret, 0, 0);
         }
@@ -255,6 +273,7 @@ fn lower(prog: Program, info: CheckedInfo) -> IrModule {
         l.scope_depth = 0;
         l.next_slot = 0;
         l.loops = [];
+        l.arena_marks = [];
 
         l_push_scope(l);
         lower_stmt(l, td.body);
@@ -309,6 +328,18 @@ fn lower_stmt(l: Lowerer, stmt_id: int) {
             lower_stmt(l, s.stmts[i]);
         }
         l_pop_scope(l);
+        return;
+    }
+    if s.kind == StmtKind::Arena {
+        let mark_slot = l_alloc_temp(l);
+        l_emit(l, OpCode::CallRt, RT_ARENA_ENTER, 0);
+        l_emit(l, OpCode::StoreLocal, mark_slot, 0);
+        push(l.arena_marks, mark_slot);
+        lower_stmt(l, s.body);
+        pop(l.arena_marks);
+        l_emit(l, OpCode::LoadLocal, mark_slot, 0);
+        l_emit(l, OpCode::CallRt, RT_ARENA_LEAVE, 1);
+        l_emit(l, OpCode::Pop, 0, 0);
         return;
     }
     if s.kind == StmtKind::Let {
@@ -434,7 +465,7 @@ fn lower_stmt(l: Lowerer, stmt_id: int) {
         let cond_start = len(l.ops);
         lower_expr(l, s.expr);
         let exit_jump = l_emit(l, OpCode::JumpIfFalse, 0, 0);
-        push(l.loops, LoopCtx { break_patches: [], continue_patches: [] });
+        push(l.loops, LoopCtx { break_patches: [], continue_patches: [], arena_depth: len(l.arena_marks) });
         lower_stmt(l, s.body);
         let lctx = pop(l.loops);
         for i in 0..len(lctx.continue_patches) {
@@ -464,7 +495,7 @@ fn lower_stmt(l: Lowerer, stmt_id: int) {
         l_emit(l, OpCode::CmpLt, 0, 0);
         let exit_jump = l_emit(l, OpCode::JumpIfFalse, 0, 0);
 
-        push(l.loops, LoopCtx { break_patches: [], continue_patches: [] });
+        push(l.loops, LoopCtx { break_patches: [], continue_patches: [], arena_depth: len(l.arena_marks) });
         lower_stmt(l, s.body);
         let lctx = pop(l.loops);
 
@@ -487,16 +518,47 @@ fn lower_stmt(l: Lowerer, stmt_id: int) {
         return;
     }
     if s.kind == StmtKind::Break {
+        let lctx = l.loops[len(l.loops) - 1];
+        if len(l.arena_marks) > lctx.arena_depth {
+            l_emit(l, OpCode::LoadLocal, l.arena_marks[lctx.arena_depth], 0);
+            l_emit(l, OpCode::CallRt, RT_ARENA_LEAVE, 1);
+            l_emit(l, OpCode::Pop, 0, 0);
+        }
         let j = l_emit(l, OpCode::Jump, 0, 0);
-        push(l.loops[len(l.loops) - 1].break_patches, j);
+        push(lctx.break_patches, j);
         return;
     }
     if s.kind == StmtKind::Continue {
+        let lctx = l.loops[len(l.loops) - 1];
+        if len(l.arena_marks) > lctx.arena_depth {
+            l_emit(l, OpCode::LoadLocal, l.arena_marks[lctx.arena_depth], 0);
+            l_emit(l, OpCode::CallRt, RT_ARENA_LEAVE, 1);
+            l_emit(l, OpCode::Pop, 0, 0);
+        }
         let j = l_emit(l, OpCode::Jump, 0, 0);
-        push(l.loops[len(l.loops) - 1].continue_patches, j);
+        push(lctx.continue_patches, j);
         return;
     }
     if s.kind == StmtKind::Return {
+        if len(l.arena_marks) > 0 {
+            let outer_mark = l.arena_marks[0];
+            if s.expr >= 0 {
+                let ret_tmp = l_alloc_temp(l);
+                lower_expr(l, s.expr);
+                l_emit(l, OpCode::StoreLocal, ret_tmp, 0);
+                l_emit(l, OpCode::LoadLocal, outer_mark, 0);
+                l_emit(l, OpCode::CallRt, RT_ARENA_LEAVE, 1);
+                l_emit(l, OpCode::Pop, 0, 0);
+                l_emit(l, OpCode::LoadLocal, ret_tmp, 0);
+            } else {
+                l_emit(l, OpCode::LoadLocal, outer_mark, 0);
+                l_emit(l, OpCode::CallRt, RT_ARENA_LEAVE, 1);
+                l_emit(l, OpCode::Pop, 0, 0);
+                l_emit(l, OpCode::PushInt, 0, 0);
+            }
+            l_emit(l, OpCode::Ret, 0, 0);
+            return;
+        }
         if s.expr >= 0 {
             lower_expr(l, s.expr);
         } else {
@@ -774,6 +836,7 @@ fn builtin_rt_id(l: Lowerer, fname: str, call_args: [int]) -> int {
         "clock_ms" => { return RT_CLOCK_MS; }
         "jit_exec" => { return RT_JIT_EXEC; }
         "heap_bytes" => { return RT_HEAP_BYTES; }
+        "live_bytes" => { return RT_LIVE_BYTES; }
         _ => { return 0; }
     }
 }
